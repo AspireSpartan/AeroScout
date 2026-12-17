@@ -1,0 +1,7 @@
+*.log
+*.mp4
+*.mov
+Thumbs.db
+.vs/
+bin/
+obj/
