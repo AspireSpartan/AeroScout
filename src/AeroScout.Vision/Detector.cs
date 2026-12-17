@@ -65,17 +65,44 @@ public sealed class Detector : IDisposable
         return (new InferenceSession(modelPath, cpu), "CPU");
     }
 
+    /// <summary>
+    /// Also scan the frame in 2 x 2 overlapping tiles, on top of the whole frame. Each tile is
+    /// scaled down about half as much, so small and far objects (a person far below the drone)
+    /// keep enough pixels to be found. Costs five model runs per scan instead of one.
+    /// </summary>
+    public bool Tiled { get; set; }
+
     /// <summary>Detects objects in one BGRA frame. Not thread-safe; call from one worker.</summary>
     public IReadOnlyList<Detection> Detect(ReadOnlySpan<byte> bgra, int width, int height, Func<int, bool>? wanted = null)
     {
+        var whole = new Region(0, 0, width, height);
+        var found = Run(bgra, width, height, whole, wanted);
+        if (!Tiled) return YoloxDecoder.Suppress(found);
+        foreach (var tile in Region.Tiles(width, height, 2, 2))
+            found.AddRange(Run(bgra, width, height, tile, wanted));
+        return YoloxDecoder.Suppress(found, containedThreshold: 0.8f);
+    }
+
+    private List<Detection> Run(ReadOnlySpan<byte> bgra, int width, int height, Region crop, Func<int, bool>? wanted)
+    {
         int size = Tier.InputSize;
-        float ratio = Letterbox.Fill(bgra, width, height, size, input);
+        float ratio = Letterbox.Fill(bgra, width, height, crop, size, input);
         var tensor = new DenseTensor<float>(input, shape);
         using var results = session.Run([NamedOnnxValue.CreateFromTensor(inputName, tensor)]);
         var output = results.First().AsTensor<float>();
         float[] raw = output is DenseTensor<float> dense ? dense.Buffer.ToArray() : output.ToArray();
-        var candidates = YoloxDecoder.Decode(raw, size, ratio, width, height, Tier.ScoreThreshold, wanted);
-        return YoloxDecoder.Suppress(candidates);
+        var found = YoloxDecoder.Decode(raw, size, ratio, crop.Width, crop.Height, Tier.ScoreThreshold, wanted);
+        if (crop.X != 0 || crop.Y != 0)
+            for (int i = 0; i < found.Count; i++)
+                found[i] = found[i] with { X = found[i].X + crop.X, Y = found[i].Y + crop.Y };
+        if (crop.Width == width && crop.Height == height) return found;
+        // A box that touches a tile edge inside the frame is an object cut by the tile. The
+        // overlapping tile or the whole-frame pass sees it whole, so drop the cut piece.
+        const float edge = 2;
+        found.RemoveAll(d =>
+            (crop.X > 0 && d.X <= crop.X + edge) || (crop.Right < width && d.Right >= crop.Right - edge) ||
+            (crop.Y > 0 && d.Y <= crop.Y + edge) || (crop.Bottom < height && d.Bottom >= crop.Bottom - edge));
+        return found;
     }
 
     public void Dispose() => session.Dispose();

@@ -106,7 +106,7 @@ public class AlertPolicyTests
 
 public class DetectorTests
 {
-    private static byte[] LoadDog()
+    internal static byte[] LoadDog()
     {
         using var file = File.OpenRead(Path.Combine(AppContext.BaseDirectory, "Fixtures", "dog-768x576.bgra.gz"));
         using var gzip = new GZipStream(file, CompressionMode.Decompress);
@@ -115,14 +115,14 @@ public class DetectorTests
         return memory.ToArray();
     }
 
-    public static TheoryData<string> Tiers => new() { "low", "high" };
+    public static TheoryData<string, bool> Tiers => new() { { "low", false }, { "high", false }, { "low", true } };
 
     [Theory]
     [MemberData(nameof(Tiers))]
-    public void FindsBicycleTruckAndDogInSampleImage(string tierName)
+    public void FindsBicycleTruckAndDogInSampleImage(string tierName, bool tiled)
     {
         var tier = ScanTier.FromName(tierName);
-        using var detector = new Detector(Path.Combine(AppContext.BaseDirectory, "models", tier.ModelFile), tier, preferGpu: false);
+        using var detector = new Detector(Path.Combine(AppContext.BaseDirectory, "models", tier.ModelFile), tier, preferGpu: false) { Tiled = tiled };
         Assert.Equal("CPU", detector.Device);
         var found = detector.Detect(LoadDog(), 768, 576, Coco.IsScanned);
 
@@ -132,7 +132,7 @@ public class DetectorTests
         AssertFound(found, new Detection(125, 130, 436, 288, 1, 1));   // bicycle
         AssertFound(found, new Detection(470, 81, 218, 89, 7, 1));     // truck
         AssertFound(found, new Detection(131, 218, 182, 322, 16, 1));  // dog
-        Assert.Equal(3, found.Count);                                  // one box per object
+        Assert.True(found.Count == 3, "Expected one box per object. Found: " + string.Join("; ", found.Select(d => $"{d.Label} {d.Score:0.00} [{d.X:0},{d.Y:0},{d.Width:0},{d.Height:0}]")));
         Assert.DoesNotContain(found, d => d.Category == ScanCategory.Person);
     }
 
@@ -166,7 +166,9 @@ public class ScanWorkerTests
         }
         var scanned = await done.Task.WaitAsync(TimeSpan.FromSeconds(30));
         Assert.Equal(42, scanned.FrameTimestamp);
-        Assert.True(scanned.Count(ScanCategory.Animal) == 1, string.Join("; ", scanned.Detections.Select(d => $"{d.Label} {d.Score:0.00} [{d.X:0},{d.Y:0},{d.Width:0},{d.Height:0}]")));
+        // One scan is never enough to confirm: the dog is drawn but not yet counted.
+        Assert.Equal(0, scanned.Count(ScanCategory.Animal));
+        Assert.True(scanned.Unconfirmed(ScanCategory.Animal) == 1, string.Join("; ", scanned.Detections.Select(d => $"{d.Label} {d.Score:0.00} [{d.X:0},{d.Y:0},{d.Width:0},{d.Height:0}]")));
         Assert.Same(scanned, worker.Latest);
     }
 
@@ -177,5 +179,126 @@ public class ScanWorkerTests
         var failed = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
         worker.Failed += message => failed.TrySetResult(message);
         Assert.Contains("model not found", await failed.Task.WaitAsync(TimeSpan.FromSeconds(10)));
+    }
+}
+
+public class TilingTests
+{
+    [Fact]
+    public void TwoByTwoTilesCoverTheFrameAndOverlap()
+    {
+        var tiles = Region.Tiles(1920, 1080, 2, 2);
+        Assert.Equal(4, tiles.Count);
+        Assert.Equal(new Region(0, 0, 1067, 600), tiles[0]);
+        Assert.Equal(1920, tiles[3].Right); Assert.Equal(1080, tiles[3].Bottom);
+        Assert.True(tiles[0].Right > tiles[1].X);   // overlap across the vertical seam
+        Assert.True(tiles[0].Bottom > tiles[2].Y);  // overlap across the horizontal seam
+    }
+
+    [Fact]
+    public void CropReadsOnlyItsRegion()
+    {
+        // 4x2 frame: left half blue, right half red. Crop the right half.
+        var bgra = new byte[4 * 2 * 4];
+        for (int y = 0; y < 2; y++)
+        for (int x = 0; x < 4; x++)
+        {
+            int i = (y * 4 + x) * 4;
+            if (x < 2) bgra[i] = 255; else bgra[i + 2] = 255;
+            bgra[i + 3] = 255;
+        }
+        var chw = new float[3 * 4 * 4];
+        float ratio = Letterbox.Fill(bgra, 4, 2, new Region(2, 0, 2, 1), 4, chw);  // 2x1 crop -> 4x2, rows 2-3 padded
+        Assert.Equal(2f, ratio);
+        Assert.Equal(0f, chw[0]);          // B plane: no blue from the left half
+        Assert.Equal(255f, chw[32]);       // R plane: red
+        Assert.Equal(114f, chw[3 * 4]);    // bottom rows are padding
+    }
+
+    [Fact]
+    public void ContainedBoxesMergeOnlyWhenAsked()
+    {
+        var whole = new Detection(100, 100, 100, 200, 0, 0.9f);
+        var part = new Detection(100, 100, 50, 80, 0, 0.6f);   // a tile saw only the top-left of the same person
+        Assert.Equal(2, YoloxDecoder.Suppress([whole, part]).Count);
+        Assert.Single(YoloxDecoder.Suppress([whole, part], containedThreshold: 0.8f));
+    }
+
+    [Fact]
+    public void AnimalsAreShownByGroup()
+    {
+        Assert.Equal("animal", new Detection(0, 0, 1, 1, 15, 1).DisplayLabel);  // cat
+        Assert.Equal("person", new Detection(0, 0, 1, 1, 0, 1).DisplayLabel);
+        Assert.Equal("truck", new Detection(0, 0, 1, 1, 7, 1).DisplayLabel);
+    }
+}
+
+public class TrackerTests
+{
+    private static Detection Person(float x, float score = 0.8f) => new(x, 100, 40, 90, 0, score);
+
+    [Fact]
+    public void ConfirmsAPersonSeenInThreeOfFourScans()
+    {
+        var tracker = new Tracker();
+        Assert.False(tracker.Update([Person(100)])[0].Confirmed);
+        Assert.False(tracker.Update([Person(104)])[0].Confirmed);
+        tracker.Update([]);                                    // one missed scan
+        var third = tracker.Update([Person(110)])[0];
+        Assert.True(third.Confirmed);
+        Assert.Equal(1, third.Id);                             // same person all along
+    }
+
+    [Fact]
+    public void LowScoreLookalikeNeverConfirms()
+    {
+        // Like a shirt on a washing line: seen every scan, but only ever at 0.40.
+        var tracker = new Tracker();
+        for (int i = 0; i < 6; i++) Assert.False(tracker.Update([Person(300, 0.40f)])[0].Confirmed);
+    }
+
+    [Fact]
+    public void FlickerOnceIsNotConfirmed()
+    {
+        var tracker = new Tracker();
+        Assert.False(tracker.Update([Person(100)])[0].Confirmed);
+        tracker.Update([]); tracker.Update([]); tracker.Update([]); tracker.Update([]);
+        var back = tracker.Update([Person(100)])[0];
+        Assert.False(back.Confirmed);
+        Assert.NotEqual(1, back.Id);                           // forgotten, so a new track
+    }
+
+    [Fact]
+    public void TwoPeopleKeepTheirOwnTracks()
+    {
+        var tracker = new Tracker();
+        for (int i = 0; i < 3; i++)
+        {
+            var objects = tracker.Update([Person(100 + i * 3), Person(600 - i * 3)]);
+            Assert.Equal(2, objects.Select(o => o.Id).Distinct().Count());
+        }
+        Assert.All(tracker.Update([Person(110), Person(590)]), o => Assert.True(o.Confirmed));
+    }
+}
+
+public class SmallObjectTests
+{
+    [Fact]
+    public void TilesFindSmallFarObjectsTheWholeFrameMisses()
+    {
+        // The sample photo shrunk to 330 x 248 inside a 1080p frame, like a scene far below the drone.
+        byte[] frame;
+        using (var file = File.OpenRead(Path.Combine(AppContext.BaseDirectory, "Fixtures", "small-dog-1920x1080.bgra.gz")))
+        using (var gzip = new GZipStream(file, CompressionMode.Decompress))
+        using (var memory = new MemoryStream()) { gzip.CopyTo(memory); frame = memory.ToArray(); }
+        var tier = ScanTier.Low;
+        using var detector = new Detector(Path.Combine(AppContext.BaseDirectory, "models", tier.ModelFile), tier, preferGpu: false);
+        int whole = detector.Detect(frame, 1920, 1080, Coco.IsScanned).Count;
+        detector.Tiled = true;
+        var tiled = detector.Detect(frame, 1920, 1080, Coco.IsScanned);
+        Console.WriteLine($"small scene: whole={whole} tiled={tiled.Count}");
+        Assert.True(tiled.Count > whole, $"whole frame found {whole}, tiles found {tiled.Count}: " +
+            string.Join("; ", tiled.Select(d => $"{d.Label} {d.Score:0.00} [{d.X:0},{d.Y:0},{d.Width:0},{d.Height:0}]")));
+        Assert.All(tiled, d => Assert.True(d.X >= 1190 && d.Y >= 690, "box outside the small scene"));
     }
 }

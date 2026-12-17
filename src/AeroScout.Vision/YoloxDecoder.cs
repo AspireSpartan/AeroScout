@@ -50,15 +50,29 @@ public static class YoloxDecoder
     /// share a rescue group (person, vehicle, animal), so one dog is not shown as "dog" and
     /// "cat", and one truck not as "truck" and "car". Other classes are compared by class.
     /// </summary>
-    public static List<Detection> Suppress(List<Detection> candidates, float iouThreshold = 0.45f, int maxResults = 100)
+    /// <param name="containedThreshold">
+    /// When set, also merges a box that lies mostly inside a better box of the same group
+    /// (overlap / smaller area above this). Used for tiled scans, where a tile can see only part
+    /// of an object that the full-frame pass sees whole.
+    /// </param>
+    public static List<Detection> Suppress(List<Detection> candidates, float iouThreshold = 0.45f, int maxResults = 100, float? containedThreshold = null)
     {
         candidates.Sort((a, b) => b.Score.CompareTo(a.Score));
         var kept = new List<Detection>();
         foreach (var candidate in candidates)
         {
             bool overlaps = false;
-            foreach (var k in kept)
-                if (SameGroup(k, candidate) && k.IoU(candidate) > iouThreshold) { overlaps = true; break; }
+            for (int i = 0; i < kept.Count && !overlaps; i++)
+            {
+                var k = kept[i];
+                if (!SameGroup(k, candidate)) continue;
+                if (k.IoU(candidate) > iouThreshold) { overlaps = true; continue; }
+                if (containedThreshold is not { } c || k.IoS(candidate) <= c) continue;
+                overlaps = true;
+                // One box holds the other: keep the bigger box (the whole object, not a part
+                // that one tile saw), with the better score and that box's label.
+                if (candidate.Area > k.Area) kept[i] = candidate with { Score = k.Score, ClassId = k.ClassId };
+            }
             if (!overlaps) kept.Add(candidate);
             if (kept.Count >= maxResults) break;
         }

@@ -2,12 +2,14 @@
 // Each channel can switch between the plain Goggles view and the Scanning view,
 // which marks people, vehicles and animals and beeps when a person appears.
 using System.Diagnostics;
+using System.Globalization;
 using System.IO;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Controls.Primitives;
 using System.Windows.Input;
 using System.Windows.Media;
+using System.Windows.Media.Imaging;
 using Rectangle = System.Windows.Shapes.Rectangle;
 using AeroScout.Vision;
 
@@ -20,6 +22,10 @@ public sealed partial class MainWindow
     private static readonly Brush AnimalInk = new SolidColorBrush(Color.FromRgb(255, 190, 60));
     private static readonly Brush LabelInk = new SolidColorBrush(Color.FromArgb(200, 0, 0, 0));
     private static readonly ScanTier scanTier = ScanTier.FromName(Environment.GetEnvironmentVariable("AEROSCOUT_TIER"));
+    // AEROSCOUT_TILES: "on", "off", or unset = automatic (on with the GPU, off on CPU). Key T switches it per channel.
+    private static readonly bool? startTiled = Environment.GetEnvironmentVariable("AEROSCOUT_TILES")?.Trim().ToLowerInvariant() switch
+    { "on" or "1" or "true" => true, "off" or "0" or "false" => false, _ => null };
+    private string TrainingFolder => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyVideos), "AeroScout", "training", DateTime.Now.ToString("yyyy-MM-dd"));
     private ScanState[]? scans;
 
     private sealed class ScanState
@@ -60,16 +66,19 @@ public sealed partial class MainWindow
             scan.Toggle.HorizontalAlignment = HorizontalAlignment.Center; scan.Toggle.VerticalAlignment = VerticalAlignment.Top;
             scan.Toggle.Margin = new Thickness(12); scan.Toggle.Padding = new Thickness(12, 8, 12, 8);
             scan.Toggle.Background = OverlayInk; scan.Toggle.FontFamily = new FontFamily("Consolas");
-            scan.Toggle.ToolTip = "Switch between the Goggles view and the Scanning view (people, vehicles, animals). Shortcut: S";
+            scan.Toggle.ToolTip = "Switch between the Goggles view and the Scanning view (people, vehicles, animals).\nS = switch view · T = tiled scanning (small, far objects) · M = save this frame for training";
             scan.Toggle.Click += (_, _) => ToggleScan(tile);
             tile.Overlay.Children.Add(scan.Toggle);
             tile.Overlay.Children.Add(summaryBadge);
         }
         PreviewKeyDown += (_, e) =>
         {
-            if (e.Key != Key.S || home || Keyboard.Modifiers != ModifierKeys.None || Keyboard.FocusedElement is TextBoxBase or ComboBox or ComboBoxItem) return;
+            if (e.Key is not (Key.S or Key.T or Key.M) || home || Keyboard.Modifiers != ModifierKeys.None || Keyboard.FocusedElement is TextBoxBase or ComboBox or ComboBoxItem) return;
             var target = tiles.FirstOrDefault(t => t.HasVideo && (focus == null || t.Index == focus)) ?? tiles[0];
-            ToggleScan(target); e.Handled = true;
+            if (e.Key == Key.S) ToggleScan(target);
+            else if (e.Key == Key.T) ToggleTiles(target);
+            else SaveForTraining(target);
+            e.Handled = true;
         };
         RefreshScanning();
     }
@@ -82,7 +91,7 @@ public sealed partial class MainWindow
         scan.Problem = null;
         if (scan.On && scan.Worker == null)
         {
-            var worker = new ScanWorker(() => new Detector(Path.Combine(AppContext.BaseDirectory, "models", scanTier.ModelFile), scanTier));
+            var worker = new ScanWorker(() => new Detector(Path.Combine(AppContext.BaseDirectory, "models", scanTier.ModelFile), scanTier)) { Tiled = startTiled };
             worker.Failed += message => Dispatcher.BeginInvoke(() =>
             {
                 scan.Problem = message; scan.On = false;
@@ -129,9 +138,11 @@ public sealed partial class MainWindow
             Draw(scan.Boxes, result!);
             int people = result!.Count(ScanCategory.Person);
             scan.Summary.Foreground = people > 0 ? PersonInk : Brushes.White;
-            scan.Summary.Text = $"{(people > 0 ? $"⚠ {people} PERSON{(people > 1 ? "S" : "")}" : "No people")}  ·  " +
+            int unsure = result.Unconfirmed(ScanCategory.Person);
+            scan.Summary.Text = $"{(people > 0 ? $"⚠ {people} PERSON{(people > 1 ? "S" : "")}" : "No people")}" +
+                (unsure > 0 ? $" (+{unsure} unsure)" : "") + "  ·  " +
                 $"{result.Count(ScanCategory.Vehicle)} vehicle  ·  {result.Count(ScanCategory.Animal)} animal  ·  " +
-                $"{result.ScansPerSecond:0} scans/s  ·  {result.Device}";
+                $"{result.ScansPerSecond:0} scans/s  ·  {result.Device}{(result.Tiled ? " · tiles" : "")}";
             if (scan.Alerts.Update(people, Stopwatch.GetElapsedTime(0)) == AlertKind.PersonFound) Beep();
         }
     }
@@ -139,20 +150,70 @@ public sealed partial class MainWindow
     private static void Draw(Canvas canvas, ScanResult result)
     {
         canvas.Children.Clear();
-        foreach (var d in result.Detections)
+        foreach (var o in result.Objects)
         {
+            var d = o.Detection;
             var ink = d.Category switch { ScanCategory.Person => PersonInk, ScanCategory.Vehicle => VehicleInk, _ => AnimalInk };
-            var box = new Rectangle { Width = d.Width, Height = d.Height, Stroke = ink, StrokeThickness = d.Category == ScanCategory.Person ? 5 : 3 };
+            // Unconfirmed boxes (seen in fewer than 3 of the last 4 scans, or low score) are dashed and faint.
+            double opacity = o.Confirmed ? 1 : 0.55;
+            var box = new Rectangle
+            {
+                Width = d.Width, Height = d.Height, Stroke = ink, Opacity = opacity,
+                StrokeThickness = o.Confirmed && d.Category == ScanCategory.Person ? 5 : 3,
+                StrokeDashArray = o.Confirmed ? null : new DoubleCollection { 4, 3 },
+            };
             Canvas.SetLeft(box, d.X); Canvas.SetTop(box, d.Y);
             canvas.Children.Add(box);
             var label = new Border
             {
-                Background = LabelInk, BorderBrush = ink, BorderThickness = new Thickness(2), Padding = new Thickness(6, 1, 6, 1),
-                Child = new TextBlock { Text = $"{d.Label} {d.Score:P0}", Foreground = ink, FontSize = 26, FontWeight = FontWeights.SemiBold },
+                Background = LabelInk, BorderBrush = ink, BorderThickness = new Thickness(2), Padding = new Thickness(6, 1, 6, 1), Opacity = opacity,
+                Child = new TextBlock { Text = $"{d.DisplayLabel}{(o.Confirmed ? "" : "?")} {d.Score:P0}", Foreground = ink, FontSize = 26, FontWeight = FontWeights.SemiBold },
             };
             Canvas.SetLeft(label, d.X); Canvas.SetTop(label, Math.Max(0, d.Y - 40));
             canvas.Children.Add(label);
         }
+    }
+
+    private void ToggleTiles(Tile tile)
+    {
+        var worker = scans?[tile.Index].Worker;
+        if (worker == null) { notice.Text = "Switch to Scanning view first (S), then press T for tiles."; return; }
+        bool now = !(worker.Latest?.Tiled ?? worker.Tiled ?? false);
+        worker.Tiled = now;
+        notice.Text = now ? "Tiled scanning on: finds smaller, farther objects; fewer scans per second." : "Tiled scanning off: whole frame only, faster.";
+    }
+
+    /// <summary>
+    /// Saves the frame on screen as a PNG plus a YOLO label file with the current boxes, for training
+    /// a better model later. Press M when the scanner gets something wrong (or misses something).
+    /// </summary>
+    private async void SaveForTraining(Tile tile)
+    {
+        if (closing || !tile.HasVideo || tile.Displayed is not { } frame) { notice.Text = "No video to save."; return; }
+        var result = scans?[tile.Index].Worker?.Latest;
+        string folder = TrainingFolder, name = $"ch{tile.Index + 1}-{DateTime.Now:HHmmss-fff}";
+        var image = BitmapSource.Create(1920, 1080, 96, 96, PixelFormats.Bgr32, null, frame.Pixels, 1920 * 4);
+        image.Freeze();
+        var saving = Task.Run(() =>
+        {
+            Directory.CreateDirectory(folder);
+            var encoder = new PngBitmapEncoder();
+            encoder.Frames.Add(BitmapFrame.Create(image));
+            using (var file = File.Create(Path.Combine(folder, name + ".png"))) encoder.Save(file);
+            // YOLO format, one line per box: class x_centre y_centre width height (0..1). These are the
+            // scanner's guesses, to be corrected in a labelling tool before training.
+            var lines = (result?.Objects ?? []).Select(o =>
+            {
+                var d = o.Detection;
+                return string.Create(CultureInfo.InvariantCulture,
+                    $"{d.ClassId} {(d.X + d.Width / 2) / 1920:0.######} {(d.Y + d.Height / 2) / 1080:0.######} {d.Width / 1920:0.######} {d.Height / 1080:0.######}");
+            });
+            File.WriteAllLines(Path.Combine(folder, name + ".txt"), lines);
+        });
+        snapshots.Add(saving);
+        try { await saving; notice.Text = "Saved for training: " + Path.Combine(folder, name + ".png"); }
+        catch (Exception error) { notice.Text = "Could not save training frame: " + error.Message; }
+        finally { snapshots.Remove(saving); }
     }
 
     /// <summary>Two short rising tones, played off the UI thread so video never stutters.</summary>

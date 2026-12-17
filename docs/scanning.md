@@ -1,4 +1,4 @@
-# AeroScout v0.1: Scanning view
+# AeroScout v0.2: Scanning view
 
 AeroScout is FPV Studio (DJI Goggles 3 live view on Windows) plus a **Scanning view** that marks people, vehicles and animals in the live feed and beeps when a person appears.
 
@@ -14,12 +14,25 @@ AeroScout is FPV Studio (DJI Goggles 3 live view on Windows) plus a **Scanning v
 ## Switch views
 
 - Click **◎ Goggles view** at the top of the video to switch to **◉ Scanning view**. Click again to switch back.
-- Keyboard: press **S**.
+- Keyboard: **S** switches the view, **T** turns tiled scanning on or off, **M** saves the frame for training.
 - In Scanning view you get:
   - **Red boxes**: people. Two rising beeps when a person appears, and a reminder beep every 8 seconds while people stay in view.
   - **Blue boxes**: vehicles (car, truck, bus, motorbike, bicycle, boat, train, plane).
-  - **Orange boxes**: animals.
-  - A status line at the bottom: count of people, vehicles and animals, scans per second, and whether the GPU or CPU is used.
+  - **Orange boxes**: animals, labelled "animal" (the model often mixes up cat, dog and sheep).
+  - **Solid boxes are confirmed**: seen in at least 3 of the last 4 scans, and for people a score of 50% or more. Only confirmed people are counted and beep.
+  - **Dashed, faint boxes with "?" are unsure**: seen once or twice, or with a low score (for example a shirt on a washing line). They are shown so the spotter can judge, but do not beep.
+  - A status line at the bottom: confirmed people (plus unsure ones), vehicles and animals, scans per second, GPU or CPU, and "tiles" when tiled scanning is on.
+
+## Small and far objects: tiled scanning
+
+The 1920-wide frame is shrunk to 416 pixels for the model, so a far person can shrink to a few pixels. With **tiled scanning** the frame is also scanned as four overlapping quarters, each shrunk about half as much, and the results are merged. It finds smaller, farther objects but runs the model five times per scan, so scans per second drop.
+
+- Default: on when the GPU is used, off on CPU.
+- Press **T** to switch it for the channel, or start with `set AEROSCOUT_TILES=on` (or `off`).
+
+## Collecting mistakes for training (M)
+
+Press **M** when the scanner is wrong (a missed person, a shirt marked as a person). AeroScout saves the frame as a PNG and the current boxes as a label file in `Videos\AeroScout\training\<date>\`. These become the dataset for training a better model: the boxes are corrected in a labelling tool, then the model is retrained.
 
 Recordings still save the clean goggles view. Recording the Scanning view (boxes burned in) comes in a later version.
 
@@ -49,8 +62,8 @@ Play any video file through the app and scan it:
 
 A video with people walking, cars and a dog is a good first test.
 
-## Known limits of v0.1
+## Known limits of v0.2
 
-- The models are general (COCO-trained), not yet trained on drone footage. Small people seen from high up are often missed. Fine-tuning on aerial search-and-rescue images is the next big step.
+- The models are general (COCO-trained), not yet trained on drone footage. They confuse similar animals and some objects with people, and miss very small people even with tiles. Fine-tuning on aerial search-and-rescue images (collected with M) is the next big step.
 - No distance estimate yet, no voice yet (beeps only), no wire or water detection yet.
 - Each channel that scans runs its own scanner. On a low-spec laptop, scan one channel at a time.

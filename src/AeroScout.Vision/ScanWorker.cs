@@ -3,9 +3,13 @@ using System.Diagnostics;
 namespace AeroScout.Vision;
 
 /// <summary>The latest scan of one frame.</summary>
-public sealed record ScanResult(IReadOnlyList<Detection> Detections, long FrameTimestamp, double InferenceMs, double ScansPerSecond, string Device)
+public sealed record ScanResult(IReadOnlyList<Tracked> Objects, long FrameTimestamp, double InferenceMs, double ScansPerSecond, string Device, bool Tiled = false)
 {
-    public int Count(ScanCategory category) => Detections.Count(d => d.Category == category);
+    public IEnumerable<Detection> Detections => Objects.Select(o => o.Detection);
+    /// <summary>Confirmed objects of a group (these count and beep).</summary>
+    public int Count(ScanCategory category) => Objects.Count(o => o.Confirmed && o.Category == category);
+    /// <summary>Boxes of a group not yet confirmed (shown faintly, not counted).</summary>
+    public int Unconfirmed(ScanCategory category) => Objects.Count(o => !o.Confirmed && o.Category == category);
 }
 
 /// <summary>
@@ -31,6 +35,10 @@ public sealed class ScanWorker : IAsyncDisposable
     public event Action<string>? Failed;
 
     public ScanResult? Latest => Volatile.Read(ref latest);
+
+    /// <summary>Scan in tiles too (see <see cref="Detector.Tiled"/>). Null = automatic: on when the GPU is used.</summary>
+    public bool? Tiled { get; set; }
+    private readonly Tracker tracker = new();
 
     public ScanWorker(Func<Detector> createDetector, int width = 1920, int height = 1080)
     {
@@ -71,12 +79,13 @@ public sealed class ScanWorker : IAsyncDisposable
                     lock (signal) { job = pending; pending = null; }
                     if (job is not { } frame) continue;
                     lastStart = Stopwatch.GetTimestamp();
-                    var found = detector.Detect(frame.Pixels, width, height, Coco.IsScanned);
+                    detector.Tiled = Tiled ?? detector.Device != "CPU";
+                    var found = tracker.Update(detector.Detect(frame.Pixels, width, height, Coco.IsScanned));
                     double ms = Stopwatch.GetElapsedTime(lastStart).TotalMilliseconds;
                     long now = Stopwatch.GetTimestamp();
                     rate.Enqueue(now);
                     while (rate.Count > 0 && Stopwatch.GetElapsedTime(rate.Peek(), now).TotalSeconds > 2) rate.Dequeue();
-                    var result = new ScanResult(found, frame.Timestamp, ms, rate.Count / 2.0, detector.Device);
+                    var result = new ScanResult(found, frame.Timestamp, ms, rate.Count / 2.0, detector.Device, detector.Tiled);
                     Volatile.Write(ref latest, result);
                     Scanned?.Invoke(result);
                 }

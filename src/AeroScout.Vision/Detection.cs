@@ -8,6 +8,9 @@ public readonly record struct Detection(float X, float Y, float Width, float Hei
 {
     public ScanCategory Category => Coco.CategoryOf(ClassId);
     public string Label => Coco.NameOf(ClassId);
+    /// <summary>What the spotter sees. Animals are shown as "animal": the small model often mixes up
+    /// species (cat, dog, sheep), and for rescue the group is what matters.</summary>
+    public string DisplayLabel => Category == ScanCategory.Animal ? "animal" : Label;
     public float Right => X + Width;
     public float Bottom => Y + Height;
     public float Area => Math.Max(0, Width) * Math.Max(0, Height);
@@ -19,6 +22,16 @@ public readonly record struct Detection(float X, float Y, float Width, float Hei
         float overlap = Math.Max(0, right - left) * Math.Max(0, bottom - top);
         float union = Area + other.Area - overlap;
         return union <= 0 ? 0 : overlap / union;
+    }
+
+    /// <summary>Overlap divided by the smaller box's area (1 when one box sits inside the other).</summary>
+    public float IoS(in Detection other)
+    {
+        float left = Math.Max(X, other.X), top = Math.Max(Y, other.Y);
+        float right = Math.Min(Right, other.Right), bottom = Math.Min(Bottom, other.Bottom);
+        float overlap = Math.Max(0, right - left) * Math.Max(0, bottom - top);
+        float smaller = Math.Min(Area, other.Area);
+        return smaller <= 0 ? 0 : overlap / smaller;
     }
 }
 
