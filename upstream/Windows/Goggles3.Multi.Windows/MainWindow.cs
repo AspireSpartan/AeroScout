@@ -46,7 +46,7 @@ public sealed partial class MainWindow : Window
 
     public MainWindow()
     {
-        Title = "FPV Studio";
+        Title = "AeroScout by SicckkVision";
         Width = Math.Min(1280, SystemParameters.WorkArea.Width * 0.94);
         Height = Math.Min(828, SystemParameters.WorkArea.Height * 0.94);
         MinWidth = 840; MinHeight = 560;
@@ -83,6 +83,7 @@ public sealed partial class MainWindow : Window
         tiles = Enumerable.Range(0, 4).Select(i => new Tile(this, i)).ToArray();
         foreach (var tile in tiles) { Grid.SetRow(tile.Surface, tile.Index / 2); Grid.SetColumn(tile.Surface, tile.Index % 2); panels.Children.Add(tile.Surface); }
         SetupStudio();
+        SetupScanning();
         connectAll.Click += async (_, _) =>
         {
             if (!multi || connectAllBusy || closing || stopAllBusy) return;
@@ -148,6 +149,7 @@ public sealed partial class MainWindow : Window
             if (tile.HasVideo && Stopwatch.GetElapsedTime(Interlocked.Read(ref tile.LastFrame)).TotalSeconds >= 3)
             { tile.HasVideo = false; tile.OutputOverlay.Visibility = Visibility.Collapsed; tile.Video.Source = null; tile.Displayed = null; Interlocked.CompareExchange(ref tile.Latest, null, frame); }
         }
+        DrawScans();
         if (now - lastStats >= 1)
         {
             foreach (var tile in tiles) tile.Fps = Interlocked.Exchange(ref tile.Frames, 0) / (now - lastStats);
@@ -230,6 +232,7 @@ public sealed partial class MainWindow : Window
             RefreshMonitor(tile);
         }
         RefreshDock();
+        RefreshScanning();
     }
     private async Task Connect(Tile tile)
     {
@@ -289,6 +292,7 @@ public sealed partial class MainWindow : Window
             entry.Stats.Frame(timestamp);
             mosaic.Update(position, mosaicGeneration, pixels, timestamp);
             Volatile.Write(ref tile.Latest, new DecodedFrame(generation, timestamp, pixels));
+            ScanFrame(tile, pixels, timestamp);
             Interlocked.Increment(ref tile.Frames);
         };
         session.Bitrate += rate => { if (Volatile.Read(ref tile.Generation) == generation) Volatile.Write(ref tile.Bitrate, rate); };
@@ -457,6 +461,7 @@ public sealed partial class MainWindow : Window
         closing = true; timer.Stop(); StopExternalTiming(); clean?.Close(); updates.Cancel(); SavePreferences(); body.IsEnabled = false;
         await Task.Yield();
         await StopAll();
+        await StopScanners();
         await Task.WhenAll(snapshots.Append(updateTask));
         readyToExit = true; Close();
     }

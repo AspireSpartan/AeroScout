@@ -22,5 +22,10 @@
     <ProjectReference Include="../Goggles3.Multi.Core/Goggles3.Multi.Core.csproj"/>
     <Resource Include="../../assets/FPVStudio.png;../../assets/AppIcon.png;../../assets/Multi.png;../../assets/Modes.png;../../assets/SimIcon.png" Link="%(Filename)%(Extension)"/>
     <Content Include="../scripts/Prepare-MultiUsb.ps1;../scripts/Prepare-Usb.ps1" Link="%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest"/>
+    <!-- AeroScout: scanning view (people, vehicle and animal detection). -->
+    <ProjectReference Include="../../../src/AeroScout.Vision/AeroScout.Vision.csproj"/>
+    <!-- DirectML runs the model on any DirectX 12 GPU (NVIDIA, AMD, Intel) and falls back to CPU. -->
+    <PackageReference Include="Microsoft.ML.OnnxRuntime.DirectML" Version="1.24.4"/>
+    <Content Include="../../../models/*.onnx" Link="models/%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest"/>
   </ItemGroup>
 </Project>

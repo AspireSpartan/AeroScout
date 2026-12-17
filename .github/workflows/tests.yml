@@ -1,0 +1,19 @@
+name: tests
+on:
+  push:
+    branches: [main]
+  pull_request:
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+      - name: Scanner tests
+        run: dotnet test tests/AeroScout.Vision.Tests -c Release
+      - name: FPV Studio tests
+        run: dotnet test upstream/Windows/Goggles3.Multi.Tests -c Release
+      - name: Build the Windows app
+        run: dotnet build upstream/Windows/Goggles3.Windows -c Release

@@ -1,0 +1,18 @@
+# Upstream: FPV Studio
+
+`upstream/` holds a copy of [FPV Studio](https://github.com/knpuma/goggle-3-liveview) (DJI Goggles 3 live view), commit `52087a4` (version 0.6.1), licensed under the GNU AGPL v3. Only the Windows app, its assets and its license files were copied; the macOS app was left out.
+
+AeroScout is a modified version of FPV Studio and is distributed under the same license (AGPL v3). Anyone who receives AeroScout, or uses it over a network, is entitled to its full source code.
+
+## AeroScout changes to the upstream files
+
+| File | Change |
+|---|---|
+| `Windows/Goggles3.Multi.Windows/Scanning.cs` | **New.** Goggles view / Scanning view switch, box overlay, status line, person beep. |
+| `Windows/Goggles3.Multi.Windows/MainWindow.cs` | Window title; five one-line hooks into the scanner (setup, frame hand-off, drawing, refresh, shutdown). |
+| `Windows/Studio.props` | References `src/AeroScout.Vision`, ONNX Runtime DirectML 1.24.4 and the `models/` folder. |
+| `Windows/scripts/Prepare-MultiUsb.ps1` | Fix: the adapter lookup compared a braced GUID string with a `[Guid]` and never matched ("The USB RNDIS adapter is not available"). Both sides are now `[Guid]`. |
+| `Windows/scripts/Publish.ps1` | Output name, scanner tests, model license, `Fix-LiveView` and `AeroScout-README.md` in the package. |
+| `LICENSE-MIT-legacy.txt` | Copied from upstream because the publish script includes it. |
+
+To see every change: `git log -p -- upstream/`.

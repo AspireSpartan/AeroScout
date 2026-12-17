@@ -12,7 +12,7 @@ try {
     if ($devices.Count -ne 1) { throw 'The selected DJI Goggles 3 USB adapter is not present.' }
     $device = $devices[0]
     if ($device.ConfigManagerErrorCode -ne 0) { throw "Windows USB device error: $($device.ConfigManagerErrorCode)." }
-    $adapter = @(Get-NetAdapter -IncludeHidden | Where-Object { $_.InterfaceGuid -eq $AdapterId })
+    $adapter = @(Get-NetAdapter -IncludeHidden | Where-Object { $_.InterfaceGuid -and ([Guid]$_.InterfaceGuid) -eq $AdapterId })
     if ($adapter.Count -ne 1) { throw 'The USB RNDIS adapter is not available.' }
     $index = $adapter[0].ifIndex
     $pool = @('192.168.60.1','192.168.60.3','192.168.60.4','192.168.60.5')
