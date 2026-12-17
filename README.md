@@ -24,3 +24,7 @@ One-click fix for FPV Studio stuck on **"Waiting for LiveView"**. Copy `Fix-Live
 You still need to turn on sharing on the goggles: **Settings → About → OTG Wired Connection**, push the 5D button backward, enable liveview sharing. With no drone linked, also enable **Settings → Camera → Advanced Camera Settings → Camera View Recording**. The video travels over USB; the laptop does not need Wi-Fi.
 
 See [docs/liveview-troubleshooting.md](docs/liveview-troubleshooting.md).
+
+## License
+
+GNU Affero General Public License v3.0 (see [LICENSE](LICENSE)). AeroScout will build on [FPV Studio](https://github.com/knpuma/goggle-3-liveview), which is AGPL v3, so AeroScout uses the same license. AeroScout is an independent project, not affiliated with DJI or the FPV Studio author.
