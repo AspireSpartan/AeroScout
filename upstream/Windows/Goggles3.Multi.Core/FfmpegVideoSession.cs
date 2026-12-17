@@ -1,0 +1,184 @@
+using System.Diagnostics;
+
+namespace Goggles3.Core;
+
+public sealed class FfmpegVideoSession : IAsyncDisposable
+{
+    public const int Width = 1920, Height = 1080, FrameSize = Width * Height * 4;
+    private readonly string decoderPath;
+    private readonly CancellationTokenSource lifetime = new();
+    private Process? decoder;
+    private Task? worker;
+    private readonly object recordingLock = new();
+    private Mp4Recorder? recorder;
+    private Task recordingFinalization = Task.CompletedTask;
+    public event Action<byte[]>? Frame;
+    public event Action<double>? Bitrate;
+    public event Action<string>? Log;
+    public event Action<string>? Ended;
+    public event Action<RecordingResult>? RecordingEnded;
+
+    private readonly bool lowLatency;
+    private readonly InstantReplay? replay;
+    public bool ReplayEnabled => replay != null;
+
+    public FfmpegVideoSession(string decoderPath, bool lowLatency = false, bool instantReplay = false)
+    {
+        this.decoderPath = decoderPath;
+        this.lowLatency = lowLatency;
+        if (instantReplay) replay = new InstantReplay();
+    }
+
+    public Task SaveReplayAsync(string path)
+        => replay?.SaveAsync(decoderPath, path) ?? throw new InvalidOperationException("Instant replay is off.");
+
+    internal static string[] DecoderArguments(bool lowLatency) =>
+        ["-hide_banner","-loglevel","error","-filter_threads","1","-flags2","+showall",
+         "-threads","2", .. (lowLatency ? new[] { "-thread_type", "slice" } : Array.Empty<string>()),
+         "-probesize","65536","-analyzeduration","0","-f","h264","-r","60","-i","pipe:0",
+         "-an","-pix_fmt","bgra","-vf","scale=1920:1080","-fps_mode","passthrough","-threads","1","-f","rawvideo","pipe:1"];
+
+    public void Start(UdpVideoReceiver receiver)
+    {
+        receiver.Bitrate += rate => Bitrate?.Invoke(rate);
+        receiver.Log += text => Log?.Invoke(text);
+        Begin((input, token) => receiver.RunAsync(async (data, ct) =>
+        {
+            await input.WriteAsync(data, ct).ConfigureAwait(false);
+            replay?.Append(data);
+        }, token));
+    }
+
+    // Explicit local-file test mode, never passed off as a live USB session.
+    public void StartReplay(string path) => Begin(async (input, token) =>
+    {
+        await using var file = File.OpenRead(path);
+        if (replay == null) await file.CopyToAsync(input, token).ConfigureAwait(false);
+        else
+        {
+            byte[] data = new byte[16384];
+            int count;
+            while ((count = await file.ReadAsync(data, token).ConfigureAwait(false)) > 0)
+            {
+                await input.WriteAsync(data.AsMemory(0, count), token).ConfigureAwait(false);
+                replay.Append(data.AsSpan(0, count));
+            }
+        }
+    }, paced: true);
+
+    private void Begin(Func<Stream, CancellationToken, Task> source, bool paced = false)
+    {
+        if (worker != null) throw new InvalidOperationException("The session is already running.");
+        decoder = CreateProcess(decoderPath, DecoderArguments(lowLatency));
+        decoder.Start();
+        Process active = decoder;
+        worker = Task.Run(async () =>
+        {
+            var errors = DrainErrorsAsync(active, text => Log?.Invoke(text));
+            Exception? sourceFailure = null;
+            var writer = Task.Run(async () =>
+            {
+                try { await source(active.StandardInput.BaseStream, lifetime.Token).ConfigureAwait(false); }
+                catch (OperationCanceledException) when (lifetime.IsCancellationRequested) { }
+                catch (Exception error) { sourceFailure = error; Log?.Invoke("USB reception: " + error.Message); }
+                finally { active.StandardInput.Close(); }
+            });
+            try
+            {
+                var watch = Stopwatch.StartNew(); long frames = 0;
+                while (!lifetime.IsCancellationRequested)
+                {
+                    // Each immutable frame is shared by the preview, mosaic and
+                    // recorder. Only publish complete reads, avoiding a second
+                    // 8 MiB write to clear memory for every frame and channel.
+                    byte[] pixels = GC.AllocateUninitializedArray<byte>(FrameSize);
+                    int offset = 0;
+                    while (offset < pixels.Length)
+                    {
+                        int read = await active.StandardOutput.BaseStream.ReadAsync(pixels.AsMemory(offset), lifetime.Token).ConfigureAwait(false);
+                        if (read == 0) break;
+                        offset += read;
+                    }
+                    if (offset != pixels.Length) break;
+                    if (paced)
+                    {
+                        double delay = frames / 60.0 - watch.Elapsed.TotalSeconds;
+                        if (delay > 0) await Task.Delay(TimeSpan.FromSeconds(delay), lifetime.Token).ConfigureAwait(false);
+                    }
+                    frames++;
+                    lock (recordingLock) recorder?.Append(pixels);
+                    Frame?.Invoke(pixels);
+                }
+                await active.WaitForExitAsync(lifetime.Token).ConfigureAwait(false);
+                if (sourceFailure != null) throw new IOException("USB reception: " + sourceFailure.Message, sourceFailure);
+                if (active.ExitCode != 0) throw new IOException($"The decoder exited with code {active.ExitCode}.");
+                Ended?.Invoke(paced ? "End of local test recording." : "The USB connection has closed.");
+            }
+            catch (OperationCanceledException) when (lifetime.IsCancellationRequested) { }
+            catch (Exception error) { Log?.Invoke(error.Message); Ended?.Invoke(error.Message); }
+            finally
+            {
+                lifetime.Cancel();
+                StopProcess(active);
+                try { await writer.ConfigureAwait(false); }
+                catch (Exception error) { if (error is not OperationCanceledException) Log?.Invoke(error.Message); }
+                await errors.ConfigureAwait(false);
+                await StopRecordingAsync().ConfigureAwait(false);
+            }
+        });
+    }
+
+    public void StartRecording(string path, int frameRate = 60, RecordingProfile profile = default)
+    {
+        lock (recordingLock)
+        {
+            if (recorder != null || !recordingFinalization.IsCompleted) throw new InvalidOperationException("A recording is already in progress or being saved.");
+            Mp4Recorder? active = null;
+            active = new Mp4Recorder(path, frameRate, profile, result =>
+            {
+                lock (recordingLock) if (ReferenceEquals(recorder, active)) recorder = null;
+                RecordingEnded?.Invoke(result);
+            });
+            recorder = active;
+        }
+    }
+
+    public Task StopRecordingAsync()
+    {
+        lock (recordingLock)
+        {
+            Mp4Recorder? active = recorder; recorder = null;
+            if (active != null) recordingFinalization = Task.WhenAll(recordingFinalization, active.FinishAsync());
+            return recordingFinalization;
+        }
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        lifetime.Cancel();
+        if (decoder != null) StopProcess(decoder);
+        if (worker != null) await worker.ConfigureAwait(false);
+        await StopRecordingAsync().ConfigureAwait(false);
+        decoder?.Dispose(); lifetime.Dispose();
+    }
+
+    internal static Process CreateProcess(string path, IEnumerable<string> arguments)
+    {
+        var info = new ProcessStartInfo(path) { UseShellExecute = false, CreateNoWindow = true,
+            RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true };
+        foreach (string argument in arguments) info.ArgumentList.Add(argument);
+        return new Process { StartInfo = info };
+    }
+
+    internal static async Task DrainErrorsAsync(Process process, Action<string> log)
+    {
+        while (await process.StandardError.ReadLineAsync().ConfigureAwait(false) is { } line) log(line);
+    }
+
+    internal static void StopProcess(Process process)
+    {
+        try { if (!process.HasExited) process.Kill(entireProcessTree: true); }
+        catch (InvalidOperationException) { /* Already exited before Kill. */ }
+        catch (System.ComponentModel.Win32Exception) when (process.HasExited) { }
+    }
+}
