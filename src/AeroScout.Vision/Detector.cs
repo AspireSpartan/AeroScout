@@ -1,0 +1,82 @@
+using System.Diagnostics;
+using Microsoft.ML.OnnxRuntime;
+using Microsoft.ML.OnnxRuntime.Tensors;
+
+namespace AeroScout.Vision;
+
+/// <summary>
+/// Performance tier. Low spec runs the small model at 416 px; high spec runs the
+/// larger model at 640 px. Both find people, vehicles and animals.
+/// </summary>
+public sealed record ScanTier(string Name, string ModelFile, int InputSize, double MaxScansPerSecond, float ScoreThreshold)
+{
+    public static readonly ScanTier Low = new("Low spec", "yolox_tiny.onnx", 416, 10, 0.35f);
+    public static readonly ScanTier High = new("High spec", "yolox_s.onnx", 640, 30, 0.35f);
+
+    public static ScanTier FromName(string? name) =>
+        string.Equals(name, "high", StringComparison.OrdinalIgnoreCase) ? High : Low;
+}
+
+/// <summary>Runs a YOLOX ONNX model on BGRA frames. Uses the GPU through DirectML on Windows when available.</summary>
+public sealed class Detector : IDisposable
+{
+    private readonly InferenceSession session;
+    private readonly string inputName;
+    private readonly float[] input;
+    private readonly int[] shape;
+    public ScanTier Tier { get; }
+    /// <summary>"GPU (DirectML)" or "CPU".</summary>
+    public string Device { get; }
+
+    public Detector(string modelPath, ScanTier tier, bool preferGpu = true)
+    {
+        Tier = tier;
+        if (!File.Exists(modelPath)) throw new FileNotFoundException("Scanner model not found. Extract the complete AeroScout ZIP.", modelPath);
+        (session, Device) = Open(modelPath, preferGpu);
+        inputName = session.InputMetadata.Keys.First();
+        int size = tier.InputSize;
+        var declared = session.InputMetadata[inputName].Dimensions;
+        if (declared.Length != 4 || declared[2] != size || declared[3] != size)
+            throw new InvalidDataException($"Model input is not 1x3x{size}x{size}.");
+        input = new float[3 * size * size];
+        shape = [1, 3, size, size];
+    }
+
+    private static (InferenceSession, string) Open(string modelPath, bool preferGpu)
+    {
+        if (preferGpu && OperatingSystem.IsWindows())
+        {
+            try
+            {
+                var gpu = new SessionOptions { GraphOptimizationLevel = GraphOptimizationLevel.ORT_ENABLE_ALL };
+                // DirectML requires these two settings.
+                gpu.EnableMemoryPattern = false;
+                gpu.ExecutionMode = ExecutionMode.ORT_SEQUENTIAL;
+                gpu.AppendExecutionProvider_DML(0);
+                return (new InferenceSession(modelPath, gpu), "GPU (DirectML)");
+            }
+            catch (Exception error) when (error is OnnxRuntimeException or EntryPointNotFoundException or DllNotFoundException)
+            {
+                Trace.WriteLine("AeroScout: DirectML unavailable, using CPU. " + error.Message);
+            }
+        }
+        var cpu = new SessionOptions { GraphOptimizationLevel = GraphOptimizationLevel.ORT_ENABLE_ALL };
+        cpu.IntraOpNumThreads = Math.Max(1, Environment.ProcessorCount / 2);
+        return (new InferenceSession(modelPath, cpu), "CPU");
+    }
+
+    /// <summary>Detects objects in one BGRA frame. Not thread-safe; call from one worker.</summary>
+    public IReadOnlyList<Detection> Detect(ReadOnlySpan<byte> bgra, int width, int height, Func<int, bool>? wanted = null)
+    {
+        int size = Tier.InputSize;
+        float ratio = Letterbox.Fill(bgra, width, height, size, input);
+        var tensor = new DenseTensor<float>(input, shape);
+        using var results = session.Run([NamedOnnxValue.CreateFromTensor(inputName, tensor)]);
+        var output = results.First().AsTensor<float>();
+        float[] raw = output is DenseTensor<float> dense ? dense.Buffer.ToArray() : output.ToArray();
+        var candidates = YoloxDecoder.Decode(raw, size, ratio, width, height, Tier.ScoreThreshold, wanted);
+        return YoloxDecoder.Suppress(candidates);
+    }
+
+    public void Dispose() => session.Dispose();
+}

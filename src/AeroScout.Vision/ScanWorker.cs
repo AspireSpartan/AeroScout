@@ -1,0 +1,95 @@
+using System.Diagnostics;
+
+namespace AeroScout.Vision;
+
+/// <summary>The latest scan of one frame.</summary>
+public sealed record ScanResult(IReadOnlyList<Detection> Detections, long FrameTimestamp, double InferenceMs, double ScansPerSecond, string Device)
+{
+    public int Count(ScanCategory category) => Detections.Count(d => d.Category == category);
+}
+
+/// <summary>
+/// Scans video frames on a background thread without ever slowing the video:
+/// only the newest frame is kept, older frames are skipped, and the scan rate is
+/// capped by the tier. Frames are shared, read-only BGRA buffers.
+/// </summary>
+public sealed class ScanWorker : IAsyncDisposable
+{
+    private readonly record struct Pending(byte[] Pixels, long Timestamp);
+
+    private readonly Func<Detector> createDetector;
+    private readonly int width, height;
+    private readonly CancellationTokenSource stop = new();
+    private readonly SemaphoreSlim signal = new(0, 1);
+    private readonly Task loop;
+    private Pending? pending;
+    private ScanResult? latest;
+
+    /// <summary>Raised on the worker thread after each scan.</summary>
+    public event Action<ScanResult>? Scanned;
+    /// <summary>Raised if the scanner cannot start or fails.</summary>
+    public event Action<string>? Failed;
+
+    public ScanResult? Latest => Volatile.Read(ref latest);
+
+    public ScanWorker(Func<Detector> createDetector, int width = 1920, int height = 1080)
+    {
+        this.createDetector = createDetector;
+        this.width = width; this.height = height;
+        loop = Task.Run(RunAsync);
+    }
+
+    /// <summary>Offers a frame; returns immediately. Replaces any frame not yet scanned.</summary>
+    public void Submit(byte[] bgra, long timestamp)
+    {
+        if (stop.IsCancellationRequested) return;
+        lock (signal)
+        {
+            pending = new Pending(bgra, timestamp);
+            if (signal.CurrentCount == 0) signal.Release();
+        }
+    }
+
+    private async Task RunAsync()
+    {
+        Detector detector;
+        try { detector = createDetector(); }
+        catch (Exception error) { Failed?.Invoke(error.Message); return; }
+        using (detector)
+        {
+            var minGap = TimeSpan.FromSeconds(1 / detector.Tier.MaxScansPerSecond);
+            var rate = new Queue<long>();
+            long lastStart = 0;
+            try
+            {
+                while (true)
+                {
+                    await signal.WaitAsync(stop.Token).ConfigureAwait(false);
+                    var wait = minGap - Stopwatch.GetElapsedTime(lastStart);
+                    if (lastStart != 0 && wait > TimeSpan.Zero) await Task.Delay(wait, stop.Token).ConfigureAwait(false);
+                    Pending? job;
+                    lock (signal) { job = pending; pending = null; }
+                    if (job is not { } frame) continue;
+                    lastStart = Stopwatch.GetTimestamp();
+                    var found = detector.Detect(frame.Pixels, width, height, Coco.IsScanned);
+                    double ms = Stopwatch.GetElapsedTime(lastStart).TotalMilliseconds;
+                    long now = Stopwatch.GetTimestamp();
+                    rate.Enqueue(now);
+                    while (rate.Count > 0 && Stopwatch.GetElapsedTime(rate.Peek(), now).TotalSeconds > 2) rate.Dequeue();
+                    var result = new ScanResult(found, frame.Timestamp, ms, rate.Count / 2.0, detector.Device);
+                    Volatile.Write(ref latest, result);
+                    Scanned?.Invoke(result);
+                }
+            }
+            catch (OperationCanceledException) when (stop.IsCancellationRequested) { }
+            catch (Exception error) { Failed?.Invoke(error.Message); }
+        }
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        stop.Cancel();
+        try { await loop.ConfigureAwait(false); } catch (OperationCanceledException) { }
+        stop.Dispose();
+    }
+}
