@@ -170,6 +170,65 @@ public sealed class RecordingTests : IDisposable
         Assert.Equal("OK", await File.ReadAllTextAsync(PathToFile));
     }
 
+    // AeroScout: alert sounds land in the sound track at the time they played, across file splits.
+    [Fact]
+    public void AudioCuesPlaceAndMixSoundsAtTheirTime()
+    {
+        var cues = new AudioCues();
+        long start = 1_000_000;
+        long halfSecond = Stopwatch.Frequency / 2;
+        cues.Add([1000, 1000, 1000], start + halfSecond);
+        cues.Add([500], start + halfSecond + Stopwatch.Frequency / AudioCues.SampleRate);
+        var buffer = new short[AudioCues.SampleRate];
+        cues.Render(start, buffer, buffer.Length);
+        int at = AudioCues.SampleRate / 2;
+        Assert.Equal(0, buffer[at - 1]);
+        Assert.Equal([1000, 1500, 1000, 0], buffer[at..(at + 4)]);
+        Assert.Equal(3000 + 500, buffer.Sum(v => (int)v));
+        // Rendering later: the cues have played out and are forgotten.
+        cues.Render(start + Stopwatch.Frequency * 2, buffer, 100);
+        Assert.All(buffer[..100], v => Assert.Equal(0, v));
+    }
+
+    [Fact]
+    public async Task RecorderWritesASoundTrackAlongsideTheVideo()
+    {
+        RecordingResult? saved = null;
+        var sinks = new List<AudioTestSink>();
+        var cues = new AudioCues();
+        long origin = 5_000_000, second = Stopwatch.Frequency;
+        var recorder = new Mp4Recorder(PathToFile, 30, default, r => saved = r, (temp, _, _) =>
+        {
+            File.WriteAllText(temp, "OK");
+            var sink = new AudioTestSink(); sinks.Add(sink); return sink;
+        }, cues);
+        cues.Add(Enumerable.Repeat((short)700, 4800).ToArray(), origin + second);   // 0.1 s beep at 1.0 s
+        for (int i = 0; i <= 60; i++) { recorder.Append([(byte)i], origin + i * second / 30); await Task.Delay(3); }   // 2 s of video
+        await recorder.FinishAsync();
+        Assert.Null(saved!.Error);
+        var sink = Assert.Single(sinks);
+        // Sound covers the whole video (2 s + the last frame), with no gaps or overlaps.
+        Assert.InRange(sink.Audio.Count, AudioCues.SampleRate * 61 / 30 - 1, AudioCues.SampleRate * 61 / 30 + 1);
+        Assert.True(sink.AudioTimes.Zip(sink.AudioTimes.Skip(1)).All(p => p.Second > p.First));
+        int beepStart = sink.Audio.FindIndex(v => v != 0);
+        Assert.InRange(beepStart, AudioCues.SampleRate - 2, AudioCues.SampleRate + 2);
+        Assert.Equal(4800, sink.Audio.Count(v => v == 700));
+    }
+
+    private sealed class AudioTestSink : IVideoSink, IAudioSink
+    {
+        internal readonly List<short> Audio = [];
+        internal readonly List<long> AudioTimes = [];
+        public void Write(byte[] pixels, long timestamp, long duration) { }
+        public void WriteAudio(short[] samples, int count, long timestamp, long duration)
+        {
+            Assert.InRange(duration, count * TimeSpan.TicksPerSecond / AudioCues.SampleRate - 1, count * TimeSpan.TicksPerSecond / AudioCues.SampleRate + 1);
+            AudioTimes.Add(timestamp); Audio.AddRange(samples.Take(count));
+        }
+        public void Finish() { }
+        public void Dispose() { }
+    }
+
     private sealed class CapturingSink(TestSink inner, List<byte> firstBytes) : IVideoSink
     {
         public void Write(byte[] pixels, long timestamp, long duration) { lock (firstBytes) firstBytes.Add(pixels[0]); inner.Write(pixels, timestamp, duration); }

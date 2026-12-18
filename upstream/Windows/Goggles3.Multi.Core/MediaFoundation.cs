@@ -29,6 +29,16 @@ internal static class MediaFoundation
     internal static readonly Guid Primaries = new("dbfbe4d7-0740-4ee0-8192-850ab0e21935");
     internal static readonly Guid TransferFunction = new("5fb0fce9-be5c-4935-a811-ec838f8eed93");
     internal static readonly Guid NominalRange = new("c21b8ee5-b956-4071-8daf-325edf5cab11");
+    // AeroScout: audio track (alert sounds in the Scanning-view recording). Values from mfapi.h.
+    internal static readonly Guid Audio = new("73647561-0000-0010-8000-00aa00389b71");
+    internal static readonly Guid PcmFormat = new("00000001-0000-0010-8000-00aa00389b71");
+    internal static readonly Guid AacFormat = new("00001610-0000-0010-8000-00aa00389b71");
+    internal static readonly Guid AudioChannels = new("37e48bf5-645e-4c5b-89de-ada9e29b696a");
+    internal static readonly Guid AudioSamplesPerSecond = new("5faeeae7-0290-4c31-9e8a-c534f68d9dba");
+    internal static readonly Guid AudioAverageBytesPerSecond = new("1aab75c8-cfef-451c-ab95-ac034b8e1731");
+    internal static readonly Guid AudioBlockAlignment = new("322de230-9eeb-43bd-ab7a-ff412251541d");
+    internal static readonly Guid AudioBitsPerSample = new("f2deb57f-40fa-4764-aa33-ed4f2d1ff669");
+    internal static readonly Guid AllSamplesIndependent = new("c9173739-5e56-461c-b713-46fb995cb95f");
 
     [DllImport("ole32.dll", PreserveSig = false)]
     internal static extern void CoInitializeEx(nint reserved, int flags);

@@ -5,15 +5,18 @@ using static Goggles3.Core.MediaFoundation;
 namespace Goggles3.Core;
 
 [SupportedOSPlatform("windows")]
-internal sealed class MediaFoundationSink : IVideoSink
+internal sealed class MediaFoundationSink : IVideoSink, IAudioSink
 {
     private const int Width = FfmpegVideoSession.Width, Height = FfmpegVideoSession.Height;
     private readonly byte[] converted = new byte[Width * Height * 3 / 2];
     private IMFSinkWriter? writer;
-    private int stream;
+    private int stream, audioStream = -1;
     private bool started, initialized;
 
-    internal MediaFoundationSink(string path, int fps, RecordingProfile profile)
+    /// <summary>True when the file has a sound track (AeroScout: requested and accepted by Windows).</summary>
+    public bool HasAudio => audioStream >= 0;
+
+    internal MediaFoundationSink(string path, int fps, RecordingProfile profile, bool audio = false)
     {
         try
         {
@@ -21,14 +24,21 @@ internal sealed class MediaFoundationSink : IVideoSink
             initialized = true;
             MFStartup(0x00020070, 0);
             started = true;
-            try { Configure(path, fps, profile, hardware: true); }
-            catch (Exception error) when (error is COMException or ArgumentException or NotSupportedException)
+            // A GPU can run out of concurrent sessions during Multi: retry using the software transform
+            // for the same codec. AeroScout: if the sound track cannot be set up, record without it
+            // rather than not at all.
+            (bool Hardware, bool Audio)[] attempts = audio
+                ? [(true, true), (false, true), (true, false), (false, false)]
+                : [(true, false), (false, false)];
+            for (int i = 0; ; i++)
             {
-                // A GPU can run out of concurrent sessions during Multi.
-                // Retry using the software transform for the same codec.
-                ReleaseWriter();
-                File.Delete(path);
-                Configure(path, fps, profile, hardware: false);
+                try { Configure(path, fps, profile, attempts[i].Hardware, attempts[i].Audio); break; }
+                catch (Exception error) when (i < attempts.Length - 1 && error is COMException or ArgumentException or NotSupportedException)
+                {
+                    ReleaseWriter();
+                    audioStream = -1;
+                    File.Delete(path);
+                }
             }
         }
         catch
@@ -38,7 +48,7 @@ internal sealed class MediaFoundationSink : IVideoSink
         }
     }
 
-    private void Configure(string path, int fps, RecordingProfile profile, bool hardware)
+    private void Configure(string path, int fps, RecordingProfile profile, bool hardware, bool audio = false)
     {
         MFCreateAttributes(out var options, 1);
         try
@@ -69,7 +79,66 @@ internal sealed class MediaFoundationSink : IVideoSink
             writer.SetInputMediaType(stream, input, 0);
         }
         finally { Marshal.ReleaseComObject(input); }
+        if (audio) AddAudioStream();
         writer.BeginWriting();
+    }
+
+    // AeroScout: mono 48 kHz 16-bit PCM in, AAC 96 kb/s out.
+    private void AddAudioStream()
+    {
+        MFCreateMediaType(out var output);
+        try
+        {
+            var attributes = (IMFAttributes)output;
+            attributes.SetGuid(MajorType, Audio);
+            attributes.SetGuid(Subtype, AacFormat);
+            attributes.SetUInt32(AudioBitsPerSample, 16);
+            attributes.SetUInt32(AudioSamplesPerSecond, AudioCues.SampleRate);
+            attributes.SetUInt32(AudioChannels, 1);
+            attributes.SetUInt32(AudioAverageBytesPerSecond, 12000);
+            writer!.AddStream(output, out audioStream);
+        }
+        finally { Marshal.ReleaseComObject(output); }
+
+        MFCreateMediaType(out var input);
+        try
+        {
+            var attributes = (IMFAttributes)input;
+            attributes.SetGuid(MajorType, Audio);
+            attributes.SetGuid(Subtype, PcmFormat);
+            attributes.SetUInt32(AudioBitsPerSample, 16);
+            attributes.SetUInt32(AudioSamplesPerSecond, AudioCues.SampleRate);
+            attributes.SetUInt32(AudioChannels, 1);
+            attributes.SetUInt32(AudioBlockAlignment, 2);
+            attributes.SetUInt32(AudioAverageBytesPerSecond, AudioCues.SampleRate * 2);
+            attributes.SetUInt32(AllSamplesIndependent, 1);
+            writer!.SetInputMediaType(audioStream, input, 0);
+        }
+        finally { Marshal.ReleaseComObject(input); }
+    }
+
+    public void WriteAudio(short[] samples, int count, long timestamp, long duration)
+    {
+        if (audioStream < 0 || count <= 0) return;
+        int bytes = count * 2;
+        MFCreateMemoryBuffer(bytes, out var buffer);
+        try
+        {
+            buffer.Lock(out var address, out _, out _);
+            try { Marshal.Copy(samples, 0, address, count); }
+            finally { buffer.Unlock(); }
+            buffer.SetCurrentLength(bytes);
+            MFCreateSample(out var sample);
+            try
+            {
+                sample.AddBuffer(buffer);
+                sample.SetSampleTime(timestamp);
+                sample.SetSampleDuration(duration);
+                writer!.WriteSample(audioStream, sample);
+            }
+            finally { Marshal.ReleaseComObject(sample); }
+        }
+        finally { Marshal.ReleaseComObject(buffer); }
     }
 
     private static void SetVideoType(IMFAttributes attributes, Guid format, int fps)

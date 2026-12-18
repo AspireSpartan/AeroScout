@@ -46,7 +46,7 @@ public sealed partial class MainWindow : Window
 
     public MainWindow()
     {
-        Title = "AeroScout by SicckkVision · v0.3";
+        Title = "AeroScout by SicckkVision · v0.3.1";
         Width = Math.Min(1280, SystemParameters.WorkArea.Width * 0.94);
         Height = Math.Min(828, SystemParameters.WorkArea.Height * 0.94);
         MinWidth = 840; MinHeight = 560;

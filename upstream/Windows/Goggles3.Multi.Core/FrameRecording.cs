@@ -24,16 +24,17 @@ public sealed class FrameRecording : IAsyncDisposable
     private Task? shutdown;
     private long lastAccepted = long.MinValue, dropped;
 
-    public FrameRecording(string path, int fps, RecordingProfile profile, Action<byte[], long> draw, Action<RecordingResult> finished)
-        : this(path, fps, profile, draw, finished, null) { }
+    /// <param name="audio">Optional sound track (alert sounds); null records video only.</param>
+    public FrameRecording(string path, int fps, RecordingProfile profile, Action<byte[], long> draw, Action<RecordingResult> finished, AudioCues? audio = null)
+        : this(path, fps, profile, draw, finished, null, audio) { }
 
     internal FrameRecording(string path, int fps, RecordingProfile profile, Action<byte[], long> draw, Action<RecordingResult> finished,
-        Func<string, int, RecordingProfile, IVideoSink>? openSink)
+        Func<string, int, RecordingProfile, IVideoSink>? openSink, AudioCues? audio = null)
     {
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(fps);
         interval = Stopwatch.Frequency / fps;
         recorder = new Mp4Recorder(path, fps, profile,
-            result => finished(result with { Dropped = result.Dropped + Interlocked.Read(ref dropped) }), openSink);
+            result => finished(result with { Dropped = result.Dropped + Interlocked.Read(ref dropped) }), openSink, audio);
         worker = Task.Factory.StartNew(() =>
         {
             // The recorder holds at most its queue (4) plus the previous frame; with the one being drawn,

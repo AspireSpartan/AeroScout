@@ -47,7 +47,7 @@ internal sealed class Mp4Recorder
     private long dropped;
 
     internal Mp4Recorder(string path, int fps, RecordingProfile profile, Action<RecordingResult> finished,
-        Func<string, int, RecordingProfile, IVideoSink>? openSink = null)
+        Func<string, int, RecordingProfile, IVideoSink>? openSink = null, AudioCues? audio = null)
     {
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(fps);
         worker = Task.Factory.StartNew(() =>
@@ -59,6 +59,23 @@ internal sealed class Mp4Recorder
             string temp = "", target = path;
             bool opening = true;
             IVideoSink? active = null;
+            // AeroScout: sound track, written alongside each stretch of video (see AudioCues).
+            long audioWritten = 0, segmentOrigin = 0;
+            short[] audioBuffer = [];
+            void WriteAudio(long videoEnd)
+            {
+                if (audio == null || active is not IAudioSink sink) return;
+                long target = videoEnd * AudioCues.SampleRate / TimeSpan.TicksPerSecond;
+                while (audioWritten < target)
+                {
+                    int count = (int)Math.Min(target - audioWritten, AudioCues.SampleRate);
+                    if (audioBuffer.Length < count) audioBuffer = new short[AudioCues.SampleRate];
+                    audio.Render(segmentOrigin + audioWritten * Stopwatch.Frequency / AudioCues.SampleRate, audioBuffer, count);
+                    sink.WriteAudio(audioBuffer, count, audioWritten * TimeSpan.TicksPerSecond / AudioCues.SampleRate,
+                        (audioWritten + count) * TimeSpan.TicksPerSecond / AudioCues.SampleRate - audioWritten * TimeSpan.TicksPerSecond / AudioCues.SampleRate);
+                    audioWritten += count;
+                }
+            }
 
             void OpenSegment()
             {
@@ -67,7 +84,8 @@ internal sealed class Mp4Recorder
                 if (completed > 0) target = Path.Combine(folder, $"{Path.GetFileNameWithoutExtension(path)}-part-{completed + 1:D3}.mp4");
                 if (File.Exists(target)) throw new IOException("Destination file already exists.");
                 temp = Path.Combine(folder, $".{Guid.NewGuid():N}.partial.mp4");
-                active = (openSink ?? OpenNative)(temp, fps, profile);
+                active = openSink != null ? openSink(temp, fps, profile) : OpenNative(temp, fps, profile, audio != null);
+                audioWritten = 0;
                 opening = false;
             }
 
@@ -92,19 +110,20 @@ internal sealed class Mp4Recorder
                     {
                         while (pending.Reader.TryRead(out var frame))
                         {
-                            if (previous == null) origin = frame.Captured;
+                            if (previous == null) segmentOrigin = origin = frame.Captured;
                             else
                             {
                                 // Arrival timestamps, not encode times or a fixed 60 fps.
                                 long elapsed = Stopwatch.GetElapsedTime(origin, frame.Captured).Ticks;
                                 long next = Math.Max(timestamp + 1, elapsed);
                                 active!.Write(previous, timestamp, Math.Min(next, limit) - timestamp);
+                                WriteAudio(Math.Min(next, limit));
                                 frames++;
                                 if (next >= limit)
                                 {
                                     CloseSegment();
                                     OpenSegment();
-                                    origin = frame.Captured;
+                                    segmentOrigin = origin = frame.Captured;
                                     timestamp = 0;
                                 }
                                 else timestamp = next;
@@ -118,6 +137,7 @@ internal sealed class Mp4Recorder
                         throw new IOException("No video frames were received.");
                     }
                     active!.Write(previous, timestamp, TimeSpan.TicksPerSecond / fps);
+                    WriteAudio(timestamp + TimeSpan.TicksPerSecond / fps);
                     frames++;
                     CloseSegment();
                 }
@@ -148,8 +168,8 @@ internal sealed class Mp4Recorder
         }, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
     }
 
-    private static IVideoSink OpenNative(string path, int fps, RecordingProfile profile)
-        => OperatingSystem.IsWindows() ? new MediaFoundationSink(path, fps, profile) :
+    private static IVideoSink OpenNative(string path, int fps, RecordingProfile profile, bool audio = false)
+        => OperatingSystem.IsWindows() ? new MediaFoundationSink(path, fps, profile, audio) :
             throw new PlatformNotSupportedException("Windows Media Foundation requires Windows.");
 
     internal void Append(byte[] pixels, long? captured = null)

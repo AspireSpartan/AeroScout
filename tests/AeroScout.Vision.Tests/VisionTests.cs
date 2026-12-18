@@ -359,3 +359,52 @@ public class OverlayTests
         Assert.Equal("1 PERSON (+1 unsure)  ·  0 vehicle  ·  0 animal  ·  12 scans/s  ·  GPU · tiles", r.Summary());
     }
 }
+
+public class AlertSoundTests
+{
+    [Fact]
+    public void PersonBeepIsTwoTonesWithoutClicks()
+    {
+        var beep = AlertSounds.PersonFound();
+        Assert.Equal(48_000 * 340 / 1000, beep.Length);
+        Assert.InRange(beep.Max(v => (int)v), 15_000, 17_000);       // 50 % volume
+        Assert.InRange(Math.Abs((int)beep[0]), 0, 100);               // fades in
+        Assert.InRange(Math.Abs((int)beep[^1]), 0, 100);              // fades out
+    }
+
+    [Theory]
+    [InlineData(44_100, 2, 16)]
+    [InlineData(48_000, 1, 16)]
+    [InlineData(22_050, 1, 24)]
+    public void LoadsWavFilesAsMono48k(int rate, int channels, int bits)
+    {
+        int frames = rate / 2;                                  // half a second
+        using var wav = new MemoryStream();
+        using (var w = new BinaryWriter(wav, System.Text.Encoding.ASCII, leaveOpen: true))
+        {
+            int bytes = bits / 8, size = frames * channels * bytes;
+            w.Write("RIFF"u8); w.Write(36 + size); w.Write("WAVE"u8);
+            w.Write("fmt "u8); w.Write(16); w.Write((short)1); w.Write((short)channels); w.Write(rate);
+            w.Write(rate * channels * bytes); w.Write((short)(channels * bytes)); w.Write((short)bits);
+            w.Write("data"u8); w.Write(size);
+            for (int f = 0; f < frames; f++)
+                for (int c = 0; c < channels; c++)
+                {
+                    int value = (int)(Math.Sin(2 * Math.PI * 440 * f / rate) * 0.25 * (bits == 24 ? 8_388_607 : 32_767));
+                    if (bits == 24) { w.Write((byte)value); w.Write((byte)(value >> 8)); w.Write((byte)(value >> 16)); }
+                    else w.Write((short)value);
+                }
+        }
+        wav.Position = 0;
+        var samples = AlertSounds.LoadWav(wav);
+        Assert.InRange(samples.Length, 23_990, 24_000);         // 0.5 s at 48 kHz
+        Assert.InRange(samples.Max(v => (int)v), 7_800, 8_400);  // 25 % volume kept
+    }
+
+    [Fact]
+    public void RejectsFilesThatAreNotWav()
+    {
+        using var junk = new MemoryStream(new byte[64]);
+        Assert.Throws<InvalidDataException>(() => AlertSounds.LoadWav(junk));
+    }
+}

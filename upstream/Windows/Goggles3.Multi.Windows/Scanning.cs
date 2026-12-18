@@ -1,7 +1,8 @@
 // AeroScout addition (not part of upstream FPV Studio): the Scanning view.
 // Each channel can switch between the plain Goggles view and the Scanning view,
 // which marks people, vehicles and animals and beeps when a person appears.
-// Record can save the clean Goggles view, the Scanning view (boxes drawn in), or both as two files.
+// Record can save the clean Goggles view, the Scanning view (boxes drawn in, with the alert sounds
+// in its sound track), or both as two files.
 using System.Diagnostics;
 using System.Globalization;
 using System.IO;
@@ -39,6 +40,13 @@ public sealed partial class MainWindow
     /// <summary>The Scanning-view recording runs at 30 FPS to spare the CPU; the clean recording keeps the full rate.</summary>
     private const int ScanningRecordingFps = 30;
 
+    /// <summary>The person alert as samples, also put into the Scanning-view recording's sound track.</summary>
+    private static readonly short[] PersonBeep = AlertSounds.PersonFound();
+    /// <summary>Optional voice line that replaces the beep: <c>sounds\person-found.wav</c> next to the app.</summary>
+    private static string PersonVoiceFile => Path.Combine(AppContext.BaseDirectory, "sounds", "person-found.wav");
+    private short[]? personVoice;
+    private MediaPlayer? voicePlayer;
+
     private sealed class ScanState
     {
         public readonly Canvas Boxes = new() { Width = 1920, Height = 1080, IsHitTestVisible = false };
@@ -56,6 +64,8 @@ public sealed partial class MainWindow
         public FrameRecording? Boxed;
         /// <summary>True when the clean recording runs next to <see cref="Boxed"/> (mode Both).</summary>
         public bool BothFiles;
+        /// <summary>The sound track of <see cref="Boxed"/>: alert sounds land here as they play.</summary>
+        public AudioCues? Cues;
 
         public ScanState(Border summaryBadge)
         {
@@ -69,6 +79,7 @@ public sealed partial class MainWindow
     {
         scans = new ScanState[tiles.Length];
         ReadAeroScoutPreferences();
+        LoadVoiceLines();
         foreach (var tile in tiles)
         {
             var summaryBadge = Badge(new TextBlock(), HorizontalAlignment.Center, VerticalAlignment.Bottom);
@@ -167,7 +178,7 @@ public sealed partial class MainWindow
             scan.Summary.Foreground = people > 0 ? PersonInk : Brushes.White;
             int unsure = result.Unconfirmed(ScanCategory.Person);
             scan.Summary.Text = (people > 0 ? "⚠ " : "") + result.Summary();
-            if (scan.Alerts.Update(people, Stopwatch.GetElapsedTime(0)) == AlertKind.PersonFound) Beep();
+            if (scan.Alerts.Update(people, Stopwatch.GetElapsedTime(0)) == AlertKind.PersonFound) PersonAlert(scan);
         }
     }
 
@@ -238,6 +249,26 @@ public sealed partial class MainWindow
         try { await saving; notice.Text = "Saved for training: " + Path.Combine(folder, name + ".png"); }
         catch (Exception error) { notice.Text = "Could not save training frame: " + error.Message; }
         finally { snapshots.Remove(saving); }
+    }
+
+    /// <summary>Plays the person alert (voice line if installed, else the beep) and adds it to the Scanning-view recording.</summary>
+    private void PersonAlert(ScanState scan)
+    {
+        Volatile.Read(ref scan.Cues)?.Add(personVoice ?? PersonBeep);
+        if (personVoice != null && voicePlayer != null) { voicePlayer.Position = TimeSpan.Zero; voicePlayer.Play(); }
+        else Beep();
+    }
+
+    private void LoadVoiceLines()
+    {
+        if (!File.Exists(PersonVoiceFile)) return;
+        try
+        {
+            using (var file = File.OpenRead(PersonVoiceFile)) personVoice = AlertSounds.LoadWav(file);
+            voicePlayer = new MediaPlayer();
+            voicePlayer.Open(new Uri(PersonVoiceFile));
+        }
+        catch (Exception error) { personVoice = null; voicePlayer = null; notice.Text = "Voice line not used (beep instead): " + error.Message; }
     }
 
     /// <summary>Two short rising tones, played off the UI thread so video never stutters.</summary>
@@ -328,16 +359,19 @@ public sealed partial class MainWindow
         string pilot = PilotName(tile);
         int channel = tile.Index + 1;
         FrameRecording? started = null;
+        var cues = new AudioCues();
         started = new FrameRecording(path, ScanningRecordingFps, profile,
             (pixels, captured) => DrawScanningView(scan, channel, pilot, pixels, captured),
             result => Dispatcher.BeginInvoke(() =>
             {
                 entry?.Recordings.Add(result);
                 Saved(result);
+                Interlocked.CompareExchange(ref scan.Cues, null, cues);
                 if (Interlocked.CompareExchange(ref scan.Boxed, null, started) == started && !both && tile.Generation == generation && !tile.Saving)
                 { tile.Recording = false; Refresh(); }   // the only file failed on its own: show Record again
-            }));
+            }), cues);
         scan.BothFiles = both;
+        Volatile.Write(ref scan.Cues, cues);
         Volatile.Write(ref scan.Boxed, started);
     }
 
@@ -346,6 +380,7 @@ public sealed partial class MainWindow
     {
         var scan = scans?[tile.Index];
         var active = scan == null ? null : Interlocked.Exchange(ref scan.Boxed, null);
+        if (scan != null && active != null) Volatile.Write(ref scan.Cues, null);
         return active?.DisposeAsync().AsTask() ?? Task.CompletedTask;
     }
 
