@@ -9,7 +9,12 @@ AeroScout is a modified version of FPV Studio and is distributed under the same 
 | File | Change |
 |---|---|
 | `Windows/Goggles3.Multi.Windows/Scanning.cs` | **New.** Goggles view / Scanning view switch (S), box overlay with confirmed/unsure boxes, status line, person beep, tiled scanning (T), save frame for training (M). |
-| `Windows/Goggles3.Multi.Windows/MainWindow.cs` | Window title (with version); five one-line hooks into the scanner (setup, frame hand-off, drawing, refresh, shutdown). |
+| `Windows/Goggles3.Multi.Windows/Scanning.cs` (v0.3) | Record mode switch (both / scanning view / goggles view), Scanning-view recording with boxes drawn in, picture with boxes (PNG button or P). |
+| `Windows/Goggles3.Multi.Windows/MainWindow.cs` | Window title (with version); hooks into the scanner (setup, frame hand-off, drawing, refresh, shutdown); Record starts and stops the recordings the record mode asks for. |
+| `Windows/Goggles3.Multi.Windows/StudioServices.cs` | The PNG button also saves the Scanning view picture when scanning; `SaveImage` takes a file name suffix. |
+| `Windows/Goggles3.Multi.Windows/SessionTools.cs` | The disk estimate counts the second file when recording both views. |
+| `Windows/Goggles3.Multi.Core/FrameRecording.cs` | **New.** Records a drawn-on copy of each frame (reused buffers, thinned to 30 FPS, drops instead of blocking) with the same encoder and splitting as the clean recording. |
+| `Windows/Goggles3.Multi.Tests/RecordingTests.cs` | Test for `FrameRecording`. |
 | `Windows/Studio.props` | References `src/AeroScout.Vision`, ONNX Runtime DirectML 1.24.4 and the `models/` folder. |
 | `Windows/scripts/Prepare-MultiUsb.ps1` | Fix: the adapter lookup compared a braced GUID string with a `[Guid]` and never matched ("The USB RNDIS adapter is not available"). Both sides are now `[Guid]`. |
 | `Windows/scripts/Publish.ps1` | Output name, scanner tests, model license, `Fix-LiveView` and `AeroScout-README.md` in the package. |

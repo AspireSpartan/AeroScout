@@ -46,7 +46,7 @@ public sealed partial class MainWindow : Window
 
     public MainWindow()
     {
-        Title = "AeroScout by SicckkVision · v0.2";
+        Title = "AeroScout by SicckkVision · v0.3";
         Width = Math.Min(1280, SystemParameters.WorkArea.Width * 0.94);
         Height = Math.Min(828, SystemParameters.WorkArea.Height * 0.94);
         MinWidth = 840; MinHeight = 560;
@@ -306,6 +306,7 @@ public sealed partial class MainWindow : Window
             entry.Recordings.Add(result);
             Saved(result);
             if (tile.Generation != generation) return;
+            _ = StopScanningRecording(tile);
             tile.Recording = false; tile.Saving = false; Refresh();
         });
         if (replay != null) session.StartReplay(replay);
@@ -335,6 +336,7 @@ public sealed partial class MainWindow : Window
         try
         {
             if (recording != null && tiles.All(t => t.Session == null)) await StopMosaic();
+            await StopScanningRecording(tile);
             await session.DisposeAsync();
         }
         catch (Exception error) { tile.Error = error.Message; }
@@ -360,8 +362,8 @@ public sealed partial class MainWindow : Window
         var session = tile.Session; if (session == null || tile.Saving) return;
         try
         {
-            if (tile.Recording) { tile.Saving = true; Refresh(); await session.StopRecordingAsync(); tile.Recording = false; }
-            else { session.StartRecording(RecordingPath($"Channel-{tile.Index + 1}"), profile: profile); tile.ActiveProfile = profile; tile.RecordStart = Stopwatch.GetTimestamp(); tile.Recording = true; }
+            if (tile.Recording) { tile.Saving = true; Refresh(); await Task.WhenAll(session.StopRecordingAsync(), StopScanningRecording(tile)); tile.Recording = false; }
+            else { StartRecordings(tile, session); tile.ActiveProfile = profile; tile.RecordStart = Stopwatch.GetTimestamp(); tile.Recording = true; }
         }
         catch (Exception error) { tile.Error = error.Message; }
         finally { tile.Saving = false; Refresh(); }

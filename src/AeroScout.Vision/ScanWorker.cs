@@ -10,6 +10,17 @@ public sealed record ScanResult(IReadOnlyList<Tracked> Objects, long FrameTimest
     public int Count(ScanCategory category) => Objects.Count(o => o.Confirmed && o.Category == category);
     /// <summary>Boxes of a group not yet confirmed (shown faintly, not counted).</summary>
     public int Unconfirmed(ScanCategory category) => Objects.Count(o => !o.Confirmed && o.Category == category);
+
+    /// <summary>The status line, for example "2 PERSONS (+1 unsure) · 0 vehicle · 1 animal · 12 scans/s · GPU · tiles".
+    /// The screen adds a warning sign in front when people are found.</summary>
+    public string Summary()
+    {
+        int people = Count(ScanCategory.Person), unsure = Unconfirmed(ScanCategory.Person);
+        return (people > 0 ? $"{people} PERSON{(people > 1 ? "S" : "")}" : "No people") +
+            (unsure > 0 ? $" (+{unsure} unsure)" : "") + "  ·  " +
+            $"{Count(ScanCategory.Vehicle)} vehicle  ·  {Count(ScanCategory.Animal)} animal  ·  " +
+            string.Create(System.Globalization.CultureInfo.InvariantCulture, $"{ScansPerSecond:0} scans/s  ·  {Device}{(Tiled ? " · tiles" : "")}");
+    }
 }
 
 /// <summary>

@@ -60,6 +60,7 @@ public sealed partial class MainWindow
         }
         var active = tiles.Where(t => t.Recording && !t.Saving).Select(t => t.ActiveProfile);
         if (recording != null) active = active.Append(mosaicProfile);
+        active = active.Concat(ExtraRecordingProfiles());
         var estimate = RecordingBudget.Estimate(bytes, profile, active);
         long minutes = estimate.Minutes;
         string time = minutes == 0 ? "< 1 min" : minutes < 60 ? $"{minutes} min" : $"{minutes / 60} h {minutes % 60:00} min";

@@ -201,17 +201,20 @@ public sealed partial class MainWindow
     private async void Snapshot(Tile tile)
     {
         if (tile.Displayed == null || closing || !tile.HasVideo) return;
-        var task = SaveImage(tile.Index, tile.Displayed.Pixels);
+        // AeroScout: in the Scanning view, also save the picture with the boxes drawn in.
+        var task = ScanningPicture(tile) is { } boxed
+            ? Task.WhenAll(SaveImage(tile.Index, tile.Displayed.Pixels), SaveImage(tile.Index, boxed, "-Scanning"))
+            : SaveImage(tile.Index, tile.Displayed.Pixels);
         snapshots.Add(task);
         try { await task; }
         finally { snapshots.Remove(task); }
     }
 
-    private async Task SaveImage(int index, byte[] pixels)
+    private async Task SaveImage(int index, byte[] pixels, string suffix = "")
     {
         try
         {
-            string filename = Path.ChangeExtension(RecordingPath($"Channel-{index + 1}"), ".png");
+            string filename = Path.ChangeExtension(RecordingPath($"Channel-{index + 1}{suffix}"), ".png");
             await Task.Run(() =>
             {
                 var image = BitmapSource.Create(1920, 1080, 96, 96, PixelFormats.Bgr32, null, pixels, 1920 * 4);

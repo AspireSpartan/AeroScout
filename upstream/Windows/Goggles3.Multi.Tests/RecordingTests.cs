@@ -148,6 +148,35 @@ public sealed class RecordingTests : IDisposable
         Assert.Equal("Original", await File.ReadAllTextAsync(PathToFile));
     }
 
+    // AeroScout: the Scanning-view recording draws each frame and thins it to the target rate.
+    [Fact]
+    public async Task FrameRecordingDrawsEachFrameAndThinsToItsRate()
+    {
+        RecordingResult? saved = null;
+        var sink = new TestSink();
+        var drawnFrames = new List<byte>();
+        var recording = new FrameRecording(PathToFile, 30, default, (pixels, _) => pixels[0] += 100, r => saved = r, (temp, _, _) => { File.WriteAllText(temp, "OK"); return new CapturingSink(sink, drawnFrames); });
+        long second = Stopwatch.Frequency;
+        byte[] original = [1];
+        // 60 fps input for half a second: every other frame is kept at 30 fps.
+        for (int i = 0; i < 30; i++) { recording.Append(i == 0 ? original : [(byte)(i + 1)], 1000 + i * second / 60); await Task.Delay(2); }
+        await recording.DisposeAsync();
+        await recording.DisposeAsync();
+        Assert.NotNull(saved);
+        Assert.Null(saved.Error);
+        Assert.Equal(1, original[0]);                       // the shared decoder frame is never changed
+        Assert.InRange(saved.Frames + saved.Dropped, 14, 16);
+        Assert.All(drawnFrames, b => Assert.True(b > 100));  // only drawn frames reach the encoder
+        Assert.Equal("OK", await File.ReadAllTextAsync(PathToFile));
+    }
+
+    private sealed class CapturingSink(TestSink inner, List<byte> firstBytes) : IVideoSink
+    {
+        public void Write(byte[] pixels, long timestamp, long duration) { lock (firstBytes) firstBytes.Add(pixels[0]); inner.Write(pixels, timestamp, duration); }
+        public void Finish() => inner.Finish();
+        public void Dispose() => inner.Dispose();
+    }
+
     private sealed class TestSink : IVideoSink
     {
         internal readonly List<long> Times = [], Durations = [];

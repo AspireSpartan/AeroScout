@@ -1,4 +1,4 @@
-# AeroScout v0.2: Scanning view
+# AeroScout v0.3: Scanning view
 
 AeroScout is FPV Studio (DJI Goggles 3 live view on Windows) plus a **Scanning view** that marks people, vehicles and animals in the live feed and beeps when a person appears.
 
@@ -6,7 +6,7 @@ AeroScout is FPV Studio (DJI Goggles 3 live view on Windows) plus a **Scanning v
 
 ## Start
 
-1. Unzip `AeroScout-v0.1-Windows-x64.zip`, for example to `C:\AeroScout`.
+1. Unzip `AeroScout-v0.3-Windows-x64.zip`, for example to `C:\AeroScout`.
 2. Connect the goggles with a USB data cable and turn on liveview sharing on the goggles (see the main README).
 3. If the live view stays on "Waiting for LiveView", double-click `Fix-LiveView.cmd` once and accept the admin prompt.
 4. Open `FPV Studio.exe` (the window title says AeroScout), choose single view and click Connect.
@@ -14,7 +14,7 @@ AeroScout is FPV Studio (DJI Goggles 3 live view on Windows) plus a **Scanning v
 ## Switch views
 
 - Click **◎ Goggles view** at the top of the video to switch to **◉ Scanning view**. Click again to switch back.
-- Keyboard: **S** switches the view, **T** turns tiled scanning on or off, **M** saves the frame for training.
+- Keyboard: **S** switches the view, **T** turns tiled scanning on or off, **P** takes a picture, **M** saves the frame for training.
 - In Scanning view you get:
   - **Red boxes**: people. Two rising beeps when a person appears, and a reminder beep every 8 seconds while people stay in view.
   - **Blue boxes**: vehicles (car, truck, bus, motorbike, bicycle, boat, train, plane).
@@ -34,7 +34,21 @@ The 1920-wide frame is shrunk to 416 pixels for the model, so a far person can s
 
 Press **M** when the scanner is wrong (a missed person, a shirt marked as a person). AeroScout saves the frame as a PNG and the current boxes as a label file in `Videos\AeroScout\training\<date>\`. These become the dataset for training a better model: the boxes are corrected in a labelling tool, then the model is retrained.
 
-Recordings still save the clean goggles view. Recording the Scanning view (boxes burned in) comes in a later version.
+## Recording and pictures
+
+Under the **● Record** button is the record mode switch. Click it to choose what Record saves (it applies to the next recording and is remembered):
+
+| Mode | Files |
+|---|---|
+| **⧉ Rec: both · 2 files** (default) | `Channel-1-<time>-<id>.mp4`, the clean goggles video, and `Channel-1-Scanning-<time>-<id>.mp4`, the Scanning view |
+| **◉ Rec: scanning view** | Only the Scanning-view video |
+| **◎ Rec: goggles view** | Only the clean video, as in FPV Studio |
+
+- The Scanning-view video has the boxes, labels and status line drawn in, plus a time stamp, channel and pilot name at the top left. While Scanning view is off it still records, marked "scanning off", so turn on Scanning view (S) before or during the flight.
+- It is recorded at 30 FPS to save CPU on laptops; the clean video keeps the full frame rate. Both use the codec and quality from Video settings, and **Split every 5 / 10 min** splits both files.
+- Files go to `Videos\Goggle 3 LiveView`. Stop recording and wait for "Saved" before closing.
+- Recording two files writes about twice as much to disk. The disk estimate at the top counts both.
+- **Pictures:** the PNG button (or **P**) saves the clean frame, and in Scanning view also `Channel-1-Scanning-….png` with the boxes drawn in.
 
 ## Low spec and high spec
 
@@ -62,7 +76,7 @@ Play any video file through the app and scan it:
 
 A video with people walking, cars and a dog is a good first test.
 
-## Known limits of v0.2
+## Known limits of v0.3
 
 - The models are general (COCO-trained), not yet trained on drone footage. They confuse similar animals and some objects with people, and miss very small people even with tiles. Fine-tuning on aerial search-and-rescue images (collected with M) is the next big step.
 - No distance estimate yet, no voice yet (beeps only), no wire or water detection yet.

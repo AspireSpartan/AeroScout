@@ -302,3 +302,60 @@ public class SmallObjectTests
         Assert.All(tiled, d => Assert.True(d.X >= 1190 && d.Y >= 690, "box outside the small scene"));
     }
 }
+
+public class OverlayTests
+{
+    private static byte[] Grey(int w, int h) { var f = new byte[w * h * 4]; Array.Fill(f, (byte)100); return f; }
+    private static (byte B, byte G, byte R) At(byte[] f, int w, int x, int y) { int i = (y * w + x) * 4; return (f[i], f[i + 1], f[i + 2]); }
+    private static ScanResult Result(params Tracked[] objects) => new(objects, 0, 5, 12, "GPU");
+
+    [Fact]
+    public void DrawsAConfirmedPersonBoxInRedWithItsLabel()
+    {
+        const int w = 640, h = 360;
+        var frame = Grey(w, h);
+        var person = new Tracked(new Detection(100, 120, 200, 150, 0, 0.87f), 1, 4, true);
+        OverlayRenderer.Draw(frame, w, h, Result(person));
+        Assert.Equal((70, 70, 255), At(frame, w, 102, 200));          // left edge, 5 px thick
+        Assert.Equal((100, 100, 100), At(frame, w, 200, 200));        // inside stays untouched
+        Assert.Equal("PERSON 87%", OverlayRenderer.LabelOf(person));
+        // Label background above the box is dark.
+        var label = At(frame, w, 103, 120 - 8);
+        Assert.True(label.R < 60 || label == (70, 70, 255), $"label area {label}");
+    }
+
+    [Fact]
+    public void UnconfirmedBoxesAreDashedAndFaint()
+    {
+        const int w = 640, h = 360;
+        var frame = Grey(w, h);
+        var maybe = new Tracked(new Detection(100, 120, 300, 150, 16, 0.42f), 2, 1, false);
+        OverlayRenderer.Draw(frame, w, h, Result(maybe));
+        var top = Enumerable.Range(100, 300).Select(x => At(frame, w, x, 121)).ToArray();
+        Assert.Contains(top, p => p == (100, 100, 100));                 // gaps in the dash
+        Assert.DoesNotContain(top, p => p == (60, 190, 255));            // never full colour (55 % opacity)
+        Assert.Contains(top, p => p.R > 150 && p.B < 100);               // but clearly orange-ish
+        Assert.Equal("ANIMAL? 42%", OverlayRenderer.LabelOf(maybe));
+    }
+
+    [Fact]
+    public void StampOnlyWhenScannerIsOffAndBoxesNearEdgesStayInside()
+    {
+        const int w = 320, h = 180;
+        var frame = Grey(w, h);
+        OverlayRenderer.Draw(frame, w, h, null, "AeroScout CH1 2026-12-18 09:00:00");
+        Assert.NotEqual((100, 100, 100), At(frame, w, 25, 25));          // stamp banner top-left
+        Assert.Equal((100, 100, 100), At(frame, w, 160, 170));            // no status line
+        var edge = new Tracked(new Detection(-20, -20, 400, 400, 2, 0.9f), 1, 4, true);
+        OverlayRenderer.Draw(frame, w, h, Result(edge));                   // must not throw
+    }
+
+    [Fact]
+    public void SummaryMatchesTheScreen()
+    {
+        var p = new Tracked(new Detection(0, 0, 10, 10, 0, 0.9f), 1, 4, true);
+        var u = new Tracked(new Detection(50, 0, 10, 10, 0, 0.3f), 2, 1, false);
+        var r = new ScanResult([p, u], 0, 5, 11.6, "GPU", Tiled: true);
+        Assert.Equal("1 PERSON (+1 unsure)  ·  0 vehicle  ·  0 animal  ·  12 scans/s  ·  GPU · tiles", r.Summary());
+    }
+}

@@ -1,6 +1,7 @@
 // AeroScout addition (not part of upstream FPV Studio): the Scanning view.
 // Each channel can switch between the plain Goggles view and the Scanning view,
 // which marks people, vehicles and animals and beeps when a person appears.
+// Record can save the clean Goggles view, the Scanning view (boxes drawn in), or both as two files.
 using System.Diagnostics;
 using System.Globalization;
 using System.IO;
@@ -12,6 +13,8 @@ using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using Rectangle = System.Windows.Shapes.Rectangle;
 using AeroScout.Vision;
+using Goggles3.Core;
+using System.Text.Json;
 
 namespace Goggles3.Multi.Windows;
 
@@ -28,6 +31,14 @@ public sealed partial class MainWindow
     private string TrainingFolder => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyVideos), "AeroScout", "training", DateTime.Now.ToString("yyyy-MM-dd"));
     private ScanState[]? scans;
 
+    /// <summary>What the Record button saves. Switched with the button under Record; applies to the next recording.</summary>
+    private enum RecordMode { Both, Scanning, Goggles }
+    private RecordMode recordMode = RecordMode.Both;
+    private static string AeroScoutSettingsFile => Path.Combine(SettingsDir, "aeroscout.json");
+    private sealed record AeroScoutPreferences(RecordMode RecordMode = RecordMode.Both);
+    /// <summary>The Scanning-view recording runs at 30 FPS to spare the CPU; the clean recording keeps the full rate.</summary>
+    private const int ScanningRecordingFps = 30;
+
     private sealed class ScanState
     {
         public readonly Canvas Boxes = new() { Width = 1920, Height = 1080, IsHitTestVisible = false };
@@ -36,10 +47,15 @@ public sealed partial class MainWindow
         public readonly TextBlock Summary = Text("", 13, Brushes.White, true);
         public readonly Border SummaryBadge;
         public readonly AlertPolicy Alerts = new();
+        public readonly Button Mode = Button("");
         public ScanWorker? Worker;
         public ScanResult? Drawn;
         public string? Problem;
-        public bool On;
+        public volatile bool On;
+        /// <summary>The Scanning-view recording in progress (boxes drawn in), if any.</summary>
+        public FrameRecording? Boxed;
+        /// <summary>True when the clean recording runs next to <see cref="Boxed"/> (mode Both).</summary>
+        public bool BothFiles;
 
         public ScanState(Border summaryBadge)
         {
@@ -52,6 +68,7 @@ public sealed partial class MainWindow
     private void SetupScanning()
     {
         scans = new ScanState[tiles.Length];
+        ReadAeroScoutPreferences();
         foreach (var tile in tiles)
         {
             var summaryBadge = Badge(new TextBlock(), HorizontalAlignment.Center, VerticalAlignment.Bottom);
@@ -66,17 +83,25 @@ public sealed partial class MainWindow
             scan.Toggle.HorizontalAlignment = HorizontalAlignment.Center; scan.Toggle.VerticalAlignment = VerticalAlignment.Top;
             scan.Toggle.Margin = new Thickness(12); scan.Toggle.Padding = new Thickness(12, 8, 12, 8);
             scan.Toggle.Background = OverlayInk; scan.Toggle.FontFamily = new FontFamily("Consolas");
-            scan.Toggle.ToolTip = "Switch between the Goggles view and the Scanning view (people, vehicles, animals).\nS = switch view · T = tiled scanning (small, far objects) · M = save this frame for training";
+            scan.Toggle.ToolTip = "Switch between the Goggles view and the Scanning view (people, vehicles, animals).\nS = switch view · T = tiled scanning (small, far objects) · P = picture (with boxes in Scanning view) · M = save this frame for training";
             scan.Toggle.Click += (_, _) => ToggleScan(tile);
             tile.Overlay.Children.Add(scan.Toggle);
+
+            // Record mode switch, directly under the Record button.
+            scan.Mode.HorizontalAlignment = HorizontalAlignment.Right; scan.Mode.VerticalAlignment = VerticalAlignment.Top;
+            scan.Mode.Margin = new Thickness(12, 58, 12, 12); scan.Mode.Padding = new Thickness(12, 6, 12, 6);
+            scan.Mode.Background = OverlayInk; scan.Mode.FontFamily = new FontFamily("Consolas"); scan.Mode.FontSize = 12;
+            scan.Mode.Click += (_, _) => CycleRecordMode();
+            tile.Overlay.Children.Add(scan.Mode);
             tile.Overlay.Children.Add(summaryBadge);
         }
         PreviewKeyDown += (_, e) =>
         {
-            if (e.Key is not (Key.S or Key.T or Key.M) || home || Keyboard.Modifiers != ModifierKeys.None || Keyboard.FocusedElement is TextBoxBase or ComboBox or ComboBoxItem) return;
+            if (e.Key is not (Key.S or Key.T or Key.M or Key.P) || home || Keyboard.Modifiers != ModifierKeys.None || Keyboard.FocusedElement is TextBoxBase or ComboBox or ComboBoxItem) return;
             var target = tiles.FirstOrDefault(t => t.HasVideo && (focus == null || t.Index == focus)) ?? tiles[0];
             if (e.Key == Key.S) ToggleScan(target);
             else if (e.Key == Key.T) ToggleTiles(target);
+            else if (e.Key == Key.P) Snapshot(target);
             else SaveForTraining(target);
             e.Handled = true;
         };
@@ -108,7 +133,9 @@ public sealed partial class MainWindow
     private void ScanFrame(Tile tile, byte[] pixels, long timestamp)
     {
         var scan = scans?[tile.Index];
+        if (scan == null) return;
         if (scan is { On: true, Worker: { } worker }) worker.Submit(pixels, timestamp);
+        Volatile.Read(ref scan.Boxed)?.Append(pixels, timestamp);
     }
 
     /// <summary>Called on every UI tick: draws new results and beeps.</summary>
@@ -139,10 +166,7 @@ public sealed partial class MainWindow
             int people = result!.Count(ScanCategory.Person);
             scan.Summary.Foreground = people > 0 ? PersonInk : Brushes.White;
             int unsure = result.Unconfirmed(ScanCategory.Person);
-            scan.Summary.Text = $"{(people > 0 ? $"⚠ {people} PERSON{(people > 1 ? "S" : "")}" : "No people")}" +
-                (unsure > 0 ? $" (+{unsure} unsure)" : "") + "  ·  " +
-                $"{result.Count(ScanCategory.Vehicle)} vehicle  ·  {result.Count(ScanCategory.Animal)} animal  ·  " +
-                $"{result.ScansPerSecond:0} scans/s  ·  {result.Device}{(result.Tiled ? " · tiles" : "")}";
+            scan.Summary.Text = (people > 0 ? "⚠ " : "") + result.Summary();
             if (scan.Alerts.Update(people, Stopwatch.GetElapsedTime(0)) == AlertKind.PersonFound) Beep();
         }
     }
@@ -232,12 +256,128 @@ public sealed partial class MainWindow
             scan.Toggle.Content = scan.On ? "◉  Scanning view" : "◎  Goggles view";
             scan.Toggle.Foreground = scan.On ? PersonInk : Brushes.White;
             scan.Toggle.Visibility = tile.Session != null ? Visibility.Visible : Visibility.Collapsed;
+            scan.Mode.Content = recordMode switch
+            {
+                RecordMode.Both => "⧉  Rec: both · 2 files",
+                RecordMode.Scanning => "◉  Rec: scanning view",
+                _ => "◎  Rec: goggles view",
+            };
+            scan.Mode.ToolTip = "What Record saves (click to switch):\n" +
+                "⧉ Both: two files at once, the clean goggles video and the Scanning view with boxes\n" +
+                "◉ Scanning view only: the video with boxes, labels, status line and time stamp\n" +
+                "◎ Goggles view only: the clean video, as in FPV Studio\n" +
+                "Applies to the next recording. Split every 5/10 min (Video settings) applies to both files.";
+            scan.Mode.Visibility = tile.Session != null ? Visibility.Visible : Visibility.Collapsed;
+            scan.Mode.IsEnabled = !tile.Recording && !tile.Saving && !closing;
         }
+    }
+
+    private void CycleRecordMode()
+    {
+        recordMode = recordMode switch { RecordMode.Both => RecordMode.Scanning, RecordMode.Scanning => RecordMode.Goggles, _ => RecordMode.Both };
+        notice.Text = recordMode switch
+        {
+            RecordMode.Both => "Record saves two files: the clean goggles video and the Scanning view with boxes.",
+            RecordMode.Scanning => "Record saves the Scanning view only (boxes drawn in). Turn on Scanning view (S) to get boxes.",
+            _ => "Record saves the clean goggles video only.",
+        };
+        SaveAeroScoutPreferences();
+        RefreshScanning();
+    }
+
+    private void ReadAeroScoutPreferences()
+    {
+        try
+        {
+            if (!File.Exists(AeroScoutSettingsFile)) return;
+            var saved = JsonSerializer.Deserialize<AeroScoutPreferences>(File.ReadAllText(AeroScoutSettingsFile));
+            if (saved != null && Enum.IsDefined(saved.RecordMode)) recordMode = saved.RecordMode;
+        }
+        catch (Exception error) { Trace.WriteLine("AeroScout: settings not read. " + error.Message); }
+    }
+
+    private void SaveAeroScoutPreferences()
+    {
+        try
+        {
+            Directory.CreateDirectory(SettingsDir);
+            File.WriteAllText(AeroScoutSettingsFile + ".new", JsonSerializer.Serialize(new AeroScoutPreferences(recordMode)));
+            File.Move(AeroScoutSettingsFile + ".new", AeroScoutSettingsFile, true);
+        }
+        catch (Exception error) { notice.Text = error.Message; }
+    }
+
+    /// <summary>Starts what the record mode asks for. Called by Record (and auto-record) instead of starting the clean recording directly.</summary>
+    private void StartRecordings(Tile tile, FfmpegVideoSession session)
+    {
+        var mode = recordMode;
+        // One name for the pair: Channel-1-<time>-<id>.mp4 and Channel-1-Scanning-<time>-<id>.mp4.
+        string clean = RecordingPath($"Channel-{tile.Index + 1}");
+        string prefix = $"Channel-{tile.Index + 1}-";
+        string scanning = Path.Combine(Path.GetDirectoryName(clean)!, prefix + "Scanning-" + Path.GetFileName(clean)[prefix.Length..]);
+        if (mode != RecordMode.Scanning) session.StartRecording(clean, profile: profile);
+        if (mode != RecordMode.Goggles) StartScanningRecording(tile, scanning, both: mode == RecordMode.Both);
+    }
+
+    private void StartScanningRecording(Tile tile, string path, bool both)
+    {
+        if (scans == null) return;
+        var scan = scans[tile.Index];
+        long generation = tile.Generation;
+        var entry = tile.Entry;
+        string pilot = PilotName(tile);
+        int channel = tile.Index + 1;
+        FrameRecording? started = null;
+        started = new FrameRecording(path, ScanningRecordingFps, profile,
+            (pixels, captured) => DrawScanningView(scan, channel, pilot, pixels, captured),
+            result => Dispatcher.BeginInvoke(() =>
+            {
+                entry?.Recordings.Add(result);
+                Saved(result);
+                if (Interlocked.CompareExchange(ref scan.Boxed, null, started) == started && !both && tile.Generation == generation && !tile.Saving)
+                { tile.Recording = false; Refresh(); }   // the only file failed on its own: show Record again
+            }));
+        scan.BothFiles = both;
+        Volatile.Write(ref scan.Boxed, started);
+    }
+
+    /// <summary>Stops the Scanning-view recording of a channel (if any) and waits until its file is saved.</summary>
+    private Task StopScanningRecording(Tile tile)
+    {
+        var scan = scans?[tile.Index];
+        var active = scan == null ? null : Interlocked.Exchange(ref scan.Boxed, null);
+        return active?.DisposeAsync().AsTask() ?? Task.CompletedTask;
+    }
+
+    /// <summary>The extra recording profiles to count for the disk estimate (the second file in mode Both).</summary>
+    private IEnumerable<RecordingProfile> ExtraRecordingProfiles() =>
+        scans == null ? [] : tiles.Where(t => scans[t.Index] is { Boxed: not null, BothFiles: true } && t.Recording && !t.Saving).Select(t => t.ActiveProfile);
+
+    /// <summary>Draws the Scanning view into a copy of a frame. Runs on the recording thread.</summary>
+    private static void DrawScanningView(ScanState scan, int channel, string pilot, byte[] pixels, long captured)
+    {
+        var result = scan.On ? scan.Worker?.Latest : null;
+        // Same rule as the screen: boxes older than a second are not shown.
+        if (result != null && Math.Abs(Stopwatch.GetElapsedTime(result.FrameTimestamp, captured).TotalSeconds) > 1) result = null;
+        string state = !scan.On ? " · scanning off" : result == null ? " · scanning…" : "";
+        string stamp = $"AeroScout · CH{channel} {pilot} · {DateTime.Now:yyyy-MM-dd HH:mm:ss}{state}";
+        OverlayRenderer.Draw(pixels, 1920, 1080, result, stamp);
+    }
+
+    /// <summary>The frame on screen with the Scanning view drawn in, or null when this channel is not scanning.</summary>
+    private byte[]? ScanningPicture(Tile tile)
+    {
+        var scan = scans?[tile.Index];
+        if (scan is not { On: true } || tile.Displayed is not { } frame) return null;
+        var copy = (byte[])frame.Pixels.Clone();
+        DrawScanningView(scan, tile.Index + 1, PilotName(tile), copy, frame.Timestamp);
+        return copy;
     }
 
     private async Task StopScanners()
     {
         if (scans == null) return;
+        await Task.WhenAll(tiles.Select(StopScanningRecording));
         foreach (var scan in scans)
         {
             var worker = scan.Worker; scan.Worker = null; scan.On = false;
